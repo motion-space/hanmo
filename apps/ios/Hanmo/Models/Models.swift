@@ -30,7 +30,11 @@ struct RGB: Codable, Hashable {
     /// Beer–Lambert absorbance of a full-strength layer of this colour over white.
     /// Ink on paper is rendered as `paper * exp(-absorbance * amount)`.
     var absorbance: SIMD3<Float> {
-        SIMD3(-log(max(Float(r), 0.03)), -log(max(Float(g), 0.03)), -log(max(Float(b), 0.03)))
+        SIMD3(
+            -log(min(1, max(Float(r), 0.03))),
+            -log(min(1, max(Float(g), 0.03))),
+            -log(min(1, max(Float(b), 0.03)))
+        )
     }
 }
 
@@ -594,15 +598,24 @@ struct WorkFolder: Identifiable, Codable, Hashable {
     var stamp: Date { changedAt ?? createdAt }
 }
 
+#if targetEnvironment(simulator)
+private let defaultSimulationMaxSide = 8000.0
+#else
+private let defaultSimulationMaxSide = 16000.0
+#endif
+
 /// Simulation resolution for a sheet of the given physical size.
-func simulationSize(widthCM: Double, heightCM: Double) -> (width: Int, height: Int, pxPerCM: Double) {
-    let maxPixels = 4_200_000.0
+func simulationSize(
+    widthCM: Double,
+    heightCM: Double,
+    maxPixels: Double = 4_200_000.0,
+    maxSide: Double = defaultSimulationMaxSide
+) -> (width: Int, height: Int, pxPerCM: Double) {
+    let w = widthCM.isFinite && widthCM > 0 ? max(1, widthCM) : 33
+    let h = heightCM.isFinite && heightCM > 0 ? max(1, heightCM) : 33
+    let pixels = maxPixels.isFinite && maxPixels > 0 ? maxPixels : 4_200_000.0
     // A long, narrow sheet also keeps each side within what a texture may be.
-    #if targetEnvironment(simulator)
-    let maxSide = 8000.0
-    #else
-    let maxSide = 16000.0
-    #endif
-    let ppc = min(40, (maxPixels / (widthCM * heightCM)).squareRoot(), maxSide / max(widthCM, heightCM))
-    return (Int((widthCM * ppc).rounded()), Int((heightCM * ppc).rounded()), ppc)
+    let side = maxSide.isFinite && maxSide > 0 ? maxSide : defaultSimulationMaxSide
+    let ppc = min(40, (pixels / (w * h)).squareRoot(), side / max(w, h))
+    return (max(1, Int((w * ppc).rounded())), max(1, Int((h * ppc).rounded())), ppc)
 }

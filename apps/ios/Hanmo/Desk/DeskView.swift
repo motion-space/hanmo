@@ -37,6 +37,9 @@ struct DeskView: View {
     /// The work's ink has been read and put on the sheet.
     @State private var laid = false
     @State private var dirty = false
+    @State private var inkDirty = false
+    @State private var thumbDirty = false
+    @State private var suppressDirty = false
     @State private var saveTask: Task<Void, Never>?
     @State private var confirmingClear = false
     /// Asking before a sample goes back to how it came, and then putting it back.
@@ -171,23 +174,33 @@ struct DeskView: View {
             }
         }
         .task { await lay() }
+        .onDisappear {
+            saveTask?.cancel()
+            saveTask = nil
+            dryTask?.cancel()
+            dryTask = nil
+            canvas.onCopybook = nil
+            canvas.onStrokeEnd = nil
+            canvas.onDry = nil
+            session.flushPersist()
+        }
         .onChanged(of: artwork.paperID) { _ in
             canvas.setPaper(artwork.paper)
-            markDirty()
+            markDirty(ink: canvas.view?.renderer?.isWet == true, thumb: true)
         }
         .onChanged(of: artwork.guide) { guide in
             canvas.setGuide(guide)
             if artwork.printedDecor != nil { setDecor() }
-            markDirty()
+            markDirty(thumb: true)
         }
         .onChanged(of: artwork.printedDecor) { _ in
             setDecor()
-            markDirty()
+            markDirty(thumb: true)
         }
         .onChanged(of: artwork.title) { _ in markDirty() }
         .onChanged(of: artwork.copybook) { copybook in
             canvas.setCopybook(copybook)
-            markDirty()
+            markDirty(thumb: true)
         }
         .onChanged(of: rubber) { canvas.setRubber($0) }
         .onChanged(of: shown) { canvas.setDeskUp($0) }
@@ -197,16 +210,14 @@ struct DeskView: View {
         }
         .onChanged(of: sealHand.seal) { _ in if sealing { canvas.setSeal(sealHand) } }
         .onChanged(of: snow) { canvas.setSnow($0, settled: artwork.snow?.fill ?? 0) }
-        .onChanged(of: artwork.snow?.size) { _ in markDirty() }
+        .onChanged(of: artwork.snow?.size) { _ in markDirty(thumb: true) }
         // A panel hangs on a button of one layout: when the desk turns or folds into another, it
         // closes rather than open again later from somewhere else.
         .onChanged(of: tall) { _ in panel = nil }
         .onChanged(of: compact) { _ in panel = nil }
         .onChanged(of: ownBar) { _ in panel = nil }
         .onChanged(of: session.ink.drying) { _ in canvas.setEvaporation(session.ink.evaporation) }
-        .onChanged(of: scenePhase) { phase in
-            if phase != .active { save() }
-        }
+        .onChanged(of: scenePhase) { handleScenePhase($0) }
         .sheet(isPresented: $makingSeal) {
             SealMakerView { sealHand.seal = $0 }
         }
@@ -371,13 +382,14 @@ struct DeskView: View {
             save()
             onClose()
         }
-        tallButton("撤销", "arrow.uturn.backward", enabled: canvas.canUndo, width: width) {
+        let editBlocked = canvas.hasDrawingTouch || canvas.placingCopybook
+        tallButton("撤销", "arrow.uturn.backward", enabled: canvas.canUndo && !editBlocked, width: width) {
             canvas.undo()
-            markDirty()
+            markDirty(ink: true)
         }
-        tallButton("重做", "arrow.uturn.forward", enabled: canvas.canRedo, width: width) {
+        tallButton("重做", "arrow.uturn.forward", enabled: canvas.canRedo && !editBlocked, width: width) {
             canvas.redo()
-            markDirty()
+            markDirty(ink: true)
         }
     }
 
@@ -548,18 +560,18 @@ struct DeskView: View {
             }
             Button {
                 canvas.undo()
-                markDirty()
+                markDirty(ink: true)
             } label: {
                 Label("撤销", systemImage: "arrow.uturn.backward")
             }
-            .disabled(!canvas.canUndo)
+            .disabled(!canvas.canUndo || canvas.hasDrawingTouch || canvas.placingCopybook)
             Button {
                 canvas.redo()
-                markDirty()
+                markDirty(ink: true)
             } label: {
                 Label("重做", systemImage: "arrow.uturn.forward")
             }
-            .disabled(!canvas.canRedo)
+            .disabled(!canvas.canRedo || canvas.hasDrawingTouch || canvas.placingCopybook)
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
             if canvas.isZoomed {
@@ -636,6 +648,8 @@ struct DeskView: View {
                       fittingWidth: { Copybook.fittingWidth(aspect: $0.aspect, sheetWidthCM: artwork.widthCM, sheetHeightCM: artwork.heightCM) },
                       onPick: takeCopybook,
                       onPlace: {
+                          sealing = false
+                          session.erasing = false
                           artwork.copybook?.hidden = nil
                           canvas.setCopybook(artwork.copybook)
                           panel = nil
@@ -772,6 +786,8 @@ struct DeskView: View {
                                     sheetWidthCM: artwork.widthCM, sheetHeightCM: artwork.heightCM)
         artwork.copybook = copybook
         canvas.setCopybook(copybook)
+        sealing = false
+        session.erasing = false
         panel = nil
         canvas.setPlacingCopybook(true)
     }
@@ -965,6 +981,7 @@ struct DeskView: View {
             if sealing {
                 panel = .seal
             } else {
+                session.erasing = false
                 canvas.setPlacingCopybook(false)
                 sealing = true
             }
@@ -1040,9 +1057,12 @@ struct DeskView: View {
         panel = nil
         saveTask?.cancel()
         dirty = false
+        inkDirty = false
+        thumbDirty = false
         canvas.setPlacingCopybook(false)
         Task {
             if let fresh = await store.resetSample(artwork) {
+                suppressDirty = true
                 artwork = fresh
                 open()
                 canvas.resetZoom()
@@ -1050,6 +1070,9 @@ struct DeskView: View {
             // The changes to the work above are not edits to be saved: let them pass first.
             try? await Task.sleep(for: .milliseconds(300))
             dirty = false
+            inkDirty = false
+            thumbDirty = false
+            suppressDirty = false
             saveTask?.cancel()
             resetting = false
         }
@@ -1103,15 +1126,22 @@ struct DeskView: View {
     /// The couplet's other sheets: the one on the desk is put away and `role` laid in its place.
     private func switchSheet(to role: CoupletRole) {
         guard artwork.couplet?.role != role, swap == nil,
-              let next = store.members(of: artwork).first(where: { $0.couplet?.role == role }) else { return }
+              store.members(of: artwork).contains(where: { $0.couplet?.role == role }) else { return }
         save()
+        guard let next = store.members(of: artwork).first(where: { $0.couplet?.role == role }) else { return }
         panel = nil
         canvas.setPlacingCopybook(false)
+        suppressDirty = true
         artwork = next
         open()
         canvas.resetZoom()
         dirty = false
+        inkDirty = false
+        thumbDirty = false
         saveTask?.cancel()
+        DispatchQueue.main.async {
+            suppressDirty = false
+        }
     }
 
     /// 上联, 下联, 横批: which of the couplet's sheets is on the desk.
@@ -1159,7 +1189,7 @@ struct DeskView: View {
               let old = canvas.picture(guides: true, effects: true, maxSide: side(from)) else {
             lay()
             canvas.resetZoom()
-            markDirty()
+            markDirty(ink: true)
             return
         }
         // Along the bottom in portrait, the dock: the basket stands on it. Down the left side
@@ -1176,7 +1206,7 @@ struct DeskView: View {
             try? await Task.sleep(for: .seconds(0.05))
             lay()
             canvas.resetZoom()
-            markDirty()
+            markDirty(ink: true)
             if let to = canvas.sheetFrame {
                 swap?.to = to
                 swap?.fresh = canvas.picture(guides: true, maxSide: side(to))
@@ -1209,9 +1239,13 @@ struct DeskView: View {
             for await _ in active { break }
         }
         guard !Task.isCancelled else { return }
+        suppressDirty = true
         open(sheet)
         laid = true
         onLaid()
+        DispatchQueue.main.async {
+            suppressDirty = false
+        }
     }
 
     /// Puts `artwork` on the desk, with its ink as given or else read here and now.
@@ -1228,7 +1262,7 @@ struct DeskView: View {
         canvas.setCopybook(artwork.copybook)
         canvas.setCopybookImage(store.loadCopybook(for: artwork))
         canvas.onCopybook = { artwork.copybook = $0 }
-        canvas.onStrokeEnd = { markDirty() }
+        canvas.onStrokeEnd = { markDirty(ink: true) }
         canvas.onDry = { showDry() }
         if ProcessInfo.processInfo.arguments.contains("-demo") { canvas.view?.runDemo() }
         #if DEBUG
@@ -1261,11 +1295,40 @@ struct DeskView: View {
     }
     #endif
 
-    private func markDirty() {
+    private func handleScenePhase(_ phase: ScenePhase) {
+        if phase == .active {
+            if laid, dirty || inkDirty || thumbDirty {
+                scheduleSaveTask()
+            }
+        } else if phase == .inactive {
+            session.flushPersist()
+            save()
+        } else if phase == .background {
+            session.flushPersist()
+            saveTask?.cancel()
+            saveTask = nil
+            if dirty {
+                dirty = false
+                store.update(artwork)
+            }
+        }
+    }
+
+    private func markDirty(ink: Bool = false, thumb: Bool = false) {
         // The demo writes over whichever work is open: that is never to be kept.
         if ProcessInfo.processInfo.arguments.contains("-demo") { return }
-        if resetting { return }
+        guard laid, !resetting, !suppressDirty else { return }
         dirty = true
+        if ink {
+            inkDirty = true
+            thumbDirty = true
+        } else if thumb {
+            thumbDirty = true
+        }
+        scheduleSaveTask()
+    }
+
+    private func scheduleSaveTask() {
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(for: .seconds(10))
@@ -1281,25 +1344,42 @@ struct DeskView: View {
 
     private func save() {
         saveTask?.cancel()
+        saveTask = nil
         // Whatever is on the desk while a sample is put back is not to be kept.
         if resetting { return }
         // Nor a sheet still bare, its ink not yet read: that would be saved over the ink.
         guard laid else { return }
-        // How deep the snow lies now goes with the work, and into its thumbnail.
-        let fill = artwork.snow != nil ? canvas.snowFill : nil
-        let settled = fill != nil && abs((fill ?? 0) - (artwork.snow?.fill ?? 0)) > 0.02
-        if let fill { artwork.snow?.fill = fill }
-        guard dirty, let export = canvas.export() else {
+        // Never submit GPU export/thumbnail passes after entering `.background`.
+        let inBackground = UIApplication.shared.applicationState == .background
+        if inBackground {
             if dirty {
-                store.update(artwork)
-            } else if settled {
-                // Only the snow has changed since the ink was saved: a new picture, the same ink.
-                if let thumbnail = canvas.thumbnail() { store.saveThumbnail(thumbnail, for: artwork) }
+                dirty = false
                 store.update(artwork)
             }
             return
         }
+        // How deep the snow lies now goes with the work, and into its thumbnail.
+        let fill = artwork.snow != nil ? canvas.snowFill : nil
+        let settled = fill != nil && abs((fill ?? 0) - (artwork.snow?.fill ?? 0)) > 0.02
+        if let fill { artwork.snow?.fill = fill }
+        guard inkDirty else {
+            if dirty || settled {
+                if thumbDirty || settled, let thumbnail = canvas.thumbnail() {
+                    store.saveThumbnail(thumbnail, for: artwork)
+                }
+                dirty = false
+                thumbDirty = false
+                store.update(artwork)
+            }
+            return
+        }
+        guard let export = canvas.export() else {
+            if dirty { store.update(artwork) }
+            return
+        }
         dirty = false
+        inkDirty = false
+        thumbDirty = false
         artwork.inkWidth = export.width
         artwork.inkHeight = export.height
         store.saveInk(export.ink, fine: export.fine, recording: export.recording, thumbnail: export.thumbnail, for: artwork)

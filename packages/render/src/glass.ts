@@ -4,7 +4,7 @@
 // reads the glass's own old picture back. While nothing under a glass changes its copies stand as
 // they are: what is drawn over it (a panel's own contents) has it laid on again from them, without
 // reading the page or blurring it anew.
-import { drawFullscreen, FULLSCREEN_VS, Program, type GL } from './gl';
+import { drawFullscreen, FULLSCREEN_VS, maxTextureSize, Program, type GL } from './gl';
 import { GLASS_BLUR_FS, GLASS_CLEAR_FS, GLASS_DOWN_FS, GLASS_LENS_FS, GLASS_REGULAR_FS } from './shaders/glass';
 
 /** Integer rectangle in device pixels, y running down. */
@@ -115,6 +115,41 @@ class Tex {
   }
 }
 
+interface BlurKernel {
+  center: number;
+  count: number;
+  taps: Float32Array;
+}
+
+const kernelCache = new Map<number, BlurKernel>();
+function getBlurKernel(sigma: number): BlurKernel {
+  const key = Math.max(0, Math.round(sigma * 1000));
+  let k = kernelCache.get(key);
+  if (k) return k;
+  const s = key / 1000;
+  const r = Math.min(40, Math.ceil(s * 3));
+  const inv2s2 = -0.5 / Math.max(s * s, 1e-4);
+  const taps = new Float32Array(40);
+  let wsum = 1;
+  let count = 0;
+  for (let i = 1; i <= r; i += 2) {
+    const w0 = Math.exp(i * i * inv2s2);
+    const w1 = Math.exp((i + 1) * (i + 1) * inv2s2);
+    const w = w0 + w1;
+    const o = i + w1 / Math.max(w, 1e-6);
+    taps[count * 2] = w;
+    taps[count * 2 + 1] = o;
+    wsum += 2 * w;
+    count++;
+  }
+  const invW = 1 / wsum;
+  for (let i = 0; i < count; i++) taps[i * 2] *= invW;
+  k = { center: invW, count, taps };
+  if (kernelCache.size > 256) kernelCache.clear();
+  kernelCache.set(key, k);
+  return k;
+}
+
 /** One glass's copy of the page, taken and waiting to be drawn through. */
 interface Shot {
   spec: GlassSpec;
@@ -123,6 +158,8 @@ interface Shot {
   out: IRect;
   regular: boolean;
   frost: boolean;
+  qMinX: number;
+  qMinY: number;
   qMaxX: number;
   qMaxY: number;
 }
@@ -135,6 +172,8 @@ class GlassCache {
   covered: IRect | null = null;
   /** The blurred copies were made for a glass of this kind (see `blurs`). */
   blurred = '';
+  qMinX = 0;
+  qMinY = 0;
   qMaxX = 0;
   qMaxY = 0;
   shot: Shot | null = null;
@@ -146,16 +185,17 @@ class GlassCache {
 
   /** Makes room for `region`; true when the old copy no longer applies. */
   fit(r: IRect, regular: boolean) {
-    const w = r.x1 - r.x0, h = r.y1 - r.y0;
+    const maxTex = maxTextureSize(this.gl);
+    const w = Math.min(maxTex, Math.max(1, r.x1 - r.x0)), h = Math.min(maxTex, Math.max(1, r.y1 - r.y0));
     const same = this.region && this.region.x0 === r.x0 && this.region.y0 === r.y0 && this.region.x1 === r.x1 && this.region.y1 === r.y1;
     if (!this.sharp || this.sharp.w < w || this.sharp.h < h) {
       this.sharp?.dispose();
       // Some slack, so a glass that grows a little as it moves does not reallocate every frame.
-      this.sharp = new Tex(this.gl, Math.ceil(w * 1.15) + 8, Math.ceil(h * 1.15) + 8, false);
+      this.sharp = new Tex(this.gl, Math.min(maxTex, Math.ceil(w * 1.15) + 8), Math.min(maxTex, Math.ceil(h * 1.15) + 8), false);
       this.covered = null;
     }
     if (regular) {
-      const qw = Math.ceil(this.sharp.w / 4), qh = Math.ceil(this.sharp.h / 4);
+      const qw = Math.max(1, Math.ceil(this.sharp.w / 4)), qh = Math.max(1, Math.ceil(this.sharp.h / 4));
       if (!this.quarter.length || this.quarter[0].w < qw || this.quarter[0].h < qh) {
         for (const t of this.quarter) t.dispose();
         this.quarter = Array.from({ length: 5 }, () => new Tex(this.gl, qw, qh, true));
@@ -278,7 +318,7 @@ export class GlassRenderer {
       const moved = cache.fit(region, regular || frost);
       const blurred = this.blurKind(s, regular, frost);
       if (kept && !moved && cache.covered && contains(cache.covered, out) && cache.blurred === blurred) {
-        cache.shot = { spec: s, cache, region, out, regular, frost, qMaxX: cache.qMaxX, qMaxY: cache.qMaxY };
+        cache.shot = { spec: s, cache, region, out, regular, frost, qMinX: cache.qMinX, qMinY: cache.qMinY, qMaxX: cache.qMaxX, qMaxY: cache.qMaxY };
         continue;
       }
       gl.bindTexture(gl.TEXTURE_2D, cache.sharp!.tex);
@@ -286,7 +326,7 @@ export class GlassRenderer {
       // The page under it unchanged, what was copied before still holds beside what is copied now.
       cache.covered = kept && !moved && had && cache.covered && contains(had, out) ? had : out;
       cache.blurred = blurred;
-      const shot: Shot = { spec: s, cache, region, out, regular, frost, qMaxX: 0, qMaxY: 0 };
+      const shot: Shot = { spec: s, cache, region, out, regular, frost, qMinX: 0, qMinY: 0, qMaxX: 0, qMaxY: 0 };
       cache.shot = shot;
       shots.push(shot);
     }
@@ -294,6 +334,8 @@ export class GlassRenderer {
       gl.bindVertexArray(this.vao);
       for (const shot of shots) {
         this.blurs(shot.spec, shot);
+        shot.cache.qMinX = shot.qMinX;
+        shot.cache.qMinY = shot.qMinY;
         shot.cache.qMaxX = shot.qMaxX;
         shot.cache.qMaxY = shot.qMaxY;
       }
@@ -340,35 +382,53 @@ export class GlassRenderer {
     const side = Math.min(s.w, s.h) / this.density;
     const [q0, tmp, edge, panel, wide] = cache.quarter;
     const qw = Math.ceil(rw / 4), qh = Math.ceil(rh / 4);
-    const qMinX = Math.max(0.5, (cov.x0 - region.x0) / 4 + 0.5) / q0.w;
-    const qMinY = Math.max(0.5, (region.y1 - cov.y1) / 4 + 0.5) / q0.h;
+    const qMinX = (shot.qMinX = Math.max(0.5, (cov.x0 - region.x0) / 4 + 0.5) / q0.w);
+    const qMinY = (shot.qMinY = Math.max(0.5, (region.y1 - cov.y1) / 4 + 0.5) / q0.h);
     const qMaxX = (shot.qMaxX = Math.min(qw - 0.5, (cov.x1 - region.x0) / 4 - 0.5) / q0.w);
     const qMaxY = (shot.qMaxY = Math.min(qh - 0.5, (region.y1 - cov.y0) / 4 - 0.5) / q0.h);
+    const hiUVX = Math.max(qMinX, qMaxX), hiUVY = Math.max(qMinY, qMaxY);
     gl.viewport(0, 0, qw, qh);
     gl.bindFramebuffer(gl.FRAMEBUFFER, q0.fbo);
-    this.down.use().f2('uTexel', 1 / sharp.w, 1 / sharp.h).f2('uMaxUV', Math.max(cMinX, cMaxX), Math.max(cMinY, cMaxY)).tex('uSrc', 0, sharp.tex);
+    this.down
+      .use()
+      .f2('uTexel', 1 / sharp.w, 1 / sharp.h)
+      .f2('uMinUV', cMinX, cMinY)
+      .f2('uMaxUV', Math.max(cMinX, cMaxX), Math.max(cMinY, cMaxY))
+      .tex('uSrc', 0, sharp.tex);
     drawFullscreen(gl);
-    const blurInto = (dst: Tex, sigmaDP: number) => {
+    const quarterVar = (sigmaDP: number) => {
       const sigmaPx = sigmaDP * this.density;
-      const sigma = Math.sqrt(Math.max(sigmaPx * sigmaPx - SPENT, 0)) / 4;
+      return Math.max(sigmaPx * sigmaPx - SPENT, 0) / 16;
+    };
+    const blurStep = (src: Tex, dst: Tex, deltaVar: number) => {
+      const kernel = getBlurKernel(Math.sqrt(Math.max(0, deltaVar)));
       this.blur
         .use()
         .f2('uMinUV', qMinX, qMinY)
-        .f2('uMaxUV', Math.max(qMinX, qMaxX), Math.max(qMinY, qMaxY))
-        .f1('uSigma', sigma);
+        .f2('uMaxUV', hiUVX, hiUVY)
+        .f1('uCenterWeight', kernel.center)
+        .i1('uTapCount', kernel.count);
+      gl.uniform2fv(this.blur.loc('uTaps'), kernel.taps);
       gl.bindFramebuffer(gl.FRAMEBUFFER, tmp.fbo);
-      this.blur.f2('uStep', 1 / q0.w, 0).tex('uSrc', 0, q0.tex);
+      this.blur.f2('uStep', 1 / q0.w, 0).tex('uSrc', 0, src.tex);
       drawFullscreen(gl);
       gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
       this.blur.f2('uStep', 0, 1 / q0.h).tex('uSrc', 0, tmp.tex);
       drawFullscreen(gl);
     };
     if (frost) {
-      blurInto(panel, s.blur!);
+      blurStep(q0, panel, quarterVar(s.blur!));
     } else {
-      blurInto(edge, EDGE_SIGMA_DP);
-      if (side > 64) blurInto(panel, PANEL_SIGMA_DP);
-      blurInto(wide, FILL_SIGMA_DP);
+      const vEdge = quarterVar(EDGE_SIGMA_DP);
+      const vWide = quarterVar(FILL_SIGMA_DP);
+      blurStep(q0, edge, vEdge);
+      if (side > 64) {
+        const vPanel = quarterVar(PANEL_SIGMA_DP);
+        blurStep(edge, panel, vPanel - vEdge);
+        blurStep(panel, wide, vWide - vPanel);
+      } else {
+        blurStep(edge, wide, vWide - vEdge);
+      }
     }
   }
 
@@ -384,13 +444,17 @@ export class GlassRenderer {
     const shot = cache?.shot;
     if (!cache || !shot) return;
     cache.shot = null;
-    const { region, out, regular, frost, qMaxX, qMaxY } = shot;
+    const { region, out, regular, frost, qMinX, qMinY, qMaxX, qMaxY } = shot;
     const rw = region.x1 - region.x0, rh = region.y1 - region.y0;
     const sharp = cache.sharp!;
+    const cov = cache.covered ?? region;
     const side = Math.min(s.w, s.h) / this.density;
     gl.bindVertexArray(this.vao);
 
-    const sMaxX = (rw - 0.5) / sharp.w, sMaxY = (rh - 0.5) / sharp.h;
+    const sMinX = Math.max(0.5, cov.x0 - region.x0 + 0.5) / sharp.w;
+    const sMinY = Math.max(0.5, region.y1 - cov.y1 + 0.5) / sharp.h;
+    const sMaxX = Math.max(sMinX, Math.min(rw - 0.5, cov.x1 - region.x0 - 0.5) / sharp.w);
+    const sMaxY = Math.max(sMinY, Math.min(rh - 0.5, region.y1 - cov.y0 - 0.5) / sharp.h);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, viewW, viewH);
     gl.enable(gl.SCISSOR_TEST);
@@ -405,7 +469,8 @@ export class GlassRenderer {
     const p = regular ? this.regular : s.style === 'lens' ? this.lens : this.clear;
     p.use()
       .f4('uSrc', [region.x0, viewH - region.y1, 1 / sharp.w, 1 / sharp.h])
-      .f4('uSrcMax', [sMaxX, sMaxY, qMaxX, qMaxY])
+      .f4('uSrcMin', [sMinX, sMinY, qMinX, qMinY])
+      .f4('uSrcMax', [sMaxX, sMaxY, Math.max(qMinX, qMaxX), Math.max(qMinY, qMaxY)])
       .f2('uQScale', regular || frost ? 1 / (4 * cache.quarter[0].w) : 0, regular || frost ? 1 / (4 * cache.quarter[0].h) : 0)
       .f1('uViewH', viewH)
       .f1('uStrength', strength)

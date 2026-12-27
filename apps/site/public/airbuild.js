@@ -85,12 +85,17 @@ function start() {
   return true;
 }
 
-function render() {
+let bgTone = [1, 1, 1];
+function refreshBgTone() {
   const [r, g, b] = getComputedStyle(badge).getPropertyValue("--glass-tone").trim().split(/\s+/).map(Number);
+  if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) bgTone = [r / 255, g / 255, b / 255];
+}
+
+function render() {
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.uniform2f(uniforms.uRes, canvas.width, canvas.height);
   gl.uniform1f(uniforms.uAngle, angle);
-  gl.uniform3f(uniforms.uBg, r / 255, g / 255, b / 255);
+  gl.uniform3f(uniforms.uBg, bgTone[0], bgTone[1], bgTone[2]);
   gl.uniform1f(uniforms.uDark, dark.matches ? 1 : 0);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
@@ -124,8 +129,12 @@ function tick(now) {
 }
 
 if (badge && start()) {
+  refreshBgTone();
   render();
-  dark.addEventListener("change", () => setTimeout(render, 50));
+  dark.addEventListener("change", () => setTimeout(() => {
+    refreshBgTone();
+    render();
+  }, 50));
 
   badge.addEventListener("pointerenter", () => {
     if (still.matches) return;

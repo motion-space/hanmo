@@ -287,7 +287,11 @@ export const host: Host = {
         return out;
       });
     },
-    hasBlob: async (key) => !!(await host.db.getBlob(key)),
+    hasBlob: (key) =>
+      withDB(
+        (d) => request(d.transaction('blobs', 'readonly').objectStore('blobs').count(key)).then((n) => n > 0),
+        () => memBlobs.has(key),
+      ),
     putBlob: (key, blob) =>
       withDB<unknown>(
         (d) => request(d.transaction('blobs', 'readwrite').objectStore('blobs').put(blob, key)),

@@ -127,12 +127,20 @@ vertex StampV stamp_vert(uint vid [[vertex_id]], uint iid [[instance_id]],
                          const device Stamp *stamps [[buffer(0)]],
                          constant float4 &simSize [[buffer(1)]]) {
     Stamp s = stamps[iid];
-    float2 lo = min(s.tipRoot.xy - s.radii.x, s.tipRoot.zw - s.radii.y) - 3.0 - s.extra.x;
-    float2 hi = max(s.tipRoot.xy + s.radii.x, s.tipRoot.zw + s.radii.y) + 3.0 + s.extra.x;
+    float2 tip = s.tipRoot.xy, root = s.tipRoot.zw;
+    float ra = s.radii.x, rb = s.radii.y;
+    float pad = 4.5f + s.extra.x;
+    float2 d = root - tip;
+    float len = length(d);
+    float2 dir = len >= 1e-3f ? d / len : float2(1.0f, 0.0f);
+    float2 nrm = float2(-dir.y, dir.x);
+    float u0 = min(-ra, len - rb) - pad;
+    float u1 = max(ra, len + rb) + pad;
+    float vMax = max(ra, rb) + pad;
     float2 corner = float2(vid & 1, (vid >> 1) & 1);
-    float2 px = mix(lo, hi, corner);
+    float2 px = tip + dir * mix(u0, u1, corner.x) + nrm * mix(-vMax, vMax, corner.y);
     StampV o;
-    o.pos = float4(px.x / simSize.x * 2.0 - 1.0, 1.0 - px.y / simSize.y * 2.0, 0.0, 1.0);
+    o.pos = float4(px.x / simSize.x * 2.0f - 1.0f, 1.0f - px.y / simSize.y * 2.0f, 0.0f, 1.0f);
     o.iid = iid;
     return o;
 }
@@ -163,12 +171,29 @@ static float4 paperAt(texture2d<float> paper, float2 p) {
     return paper.read(uint2(clamp(p, float2(0.0), float2(paper.get_width() - 1, paper.get_height() - 1))));
 }
 
+// Bristles: the tuft is many hairs, each carrying its own amount of ink. Their tracks stay
+// coherent along the stroke, and break up into 飞白 as the brush runs dry or moves fast.
+static float bristleCarry(Stamp s, float2 p) {
+    float2 axis = s.misc.zw;
+    float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5f);
+    float hairs = 7.0f + s.radii.y * 0.5f;
+    // Distance along the stroke at this pixel rather than at the stamp, so that neighbouring
+    // stamps agree about each hair and its track comes out continuous instead of beaded.
+    float along = s.radii.w + dot(p - s.tipRoot.zw, axis);
+    float bn = vnoise(float2(lat * hairs + s.misc.y * 31.0f, along * 0.006f));
+    float bfine = vnoise(float2(lat * hairs * 3.3f + s.misc.y * 11.0f, along * 0.02f));
+    return 0.6f * bn + 0.4f * bfine;
+}
+
 // How much of the footprint actually touches the paper at this pixel.
 //
 // `p` is in sim px whatever the target; `pt` is the paper there and `edge` half the width of an
 // edge in sim px, so the same footprint can be laid down at any resolution.
-static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
+static float stampContact(Stamp s, float2 p, float4 pt, float edge,
+                          thread float &outD, thread float &outCarry, thread bool &hasCarry) {
     float d = teardrop(p, s.tipRoot.xy, s.tipRoot.zw, s.radii.x, s.radii.y);
+    outD = d;
+    hasCarry = false;
     float grain = pt.g;
 
     // A wet brush floods the tooth of the paper and leaves a clean edge; only a drying brush on
@@ -187,17 +212,9 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
     // every hair carries ink: both grain and the original bristle noise are nonnegative.
     if (cov == 0.0 || t + soft < -1e-4) return cov;
 
-    // Bristles: the tuft is many hairs, each carrying its own amount of ink. Their tracks stay
-    // coherent along the stroke, and break up into 飞白 as the brush runs dry or moves fast.
-    float2 axis = s.misc.zw;
-    float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
-    float hairs = 7.0 + s.radii.y * 0.5;
-    // Distance along the stroke at this pixel rather than at the stamp, so that neighbouring
-    // stamps agree about each hair and its track comes out continuous instead of beaded.
-    float along = s.radii.w + dot(p - s.tipRoot.zw, axis);
-    float bn = vnoise(float2(lat * hairs + s.misc.y * 31.0, along * 0.006));
-    float bfine = vnoise(float2(lat * hairs * 3.3 + s.misc.y * 11.0, along * 0.02));
-    float carry = 0.6 * bn + 0.4 * bfine;
+    float carry = bristleCarry(s, p);
+    outCarry = carry;
+    hasCarry = true;
 
     // The drier the brush, the more the hairs rather than the paper decide where ink lands.
     float hairShare = 0.62 + 0.2 * saturate(dry);
@@ -207,18 +224,11 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
 
 // Thickness of the gold a footprint leaves where it touches by `c`. Paste stands proud of the
 // paper: rounded off towards its edges, combed by the hairs.
-static float stampFilm(Stamp s, float2 p, float c) {
+static float stampFilm(Stamp s, float2 p, float c, float d, float carry, bool hasCarry) {
     if (s.extra.y <= 0.0 || c <= 0.0) return 0.0;
-    float d = teardrop(p, s.tipRoot.xy, s.tipRoot.zw, s.radii.x, s.radii.y);
     float dome = sin(1.5708 * saturate(-d / (0.6 * s.radii.y)));
-    // The hairs of stampContact.
-    float2 axis = s.misc.zw;
-    float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
-    float hairs = 7.0 + s.radii.y * 0.5;
-    float along = s.radii.w + dot(p - s.tipRoot.zw, axis);
-    float carry = 0.6 * vnoise(float2(lat * hairs + s.misc.y * 31.0, along * 0.006))
-                + 0.4 * vnoise(float2(lat * hairs * 3.3 + s.misc.y * 11.0, along * 0.02));
-    float t = s.extra.y * (0.45 + 0.55 * dome) * (0.65 + 0.7 * carry);
+    float k = hasCarry ? carry : bristleCarry(s, p);
+    float t = s.extra.y * (0.45 + 0.55 * dome) * (0.65 + 0.7 * k);
     // The thickness that covers as much of the pixel as this film over its part of it.
     return -log(1.0 - min(c * (1.0 - exp(-t)), 0.999));
 }
@@ -229,7 +239,11 @@ fragment float4 stamp_layer_frag(StampV in [[stage_in]],
                                  const device Stamp *stamps [[buffer(0)]],
                                  texture2d<float> paper [[texture(0)]]) {
     Stamp s = stamps[in.iid];
-    return s.pigment * stampContact(s, in.pos.xy, paperAt(paper, in.pos.xy), 0.8);
+    float d = 0.0f, carry = 0.0f;
+    bool hasCarry = false;
+    float c = stampContact(s, in.pos.xy, paperAt(paper, in.pos.xy), 0.8f, d, carry, hasCarry);
+    if (c <= 0.0f) discard_fragment();
+    return s.pigment * c;
 }
 
 struct FineU {
@@ -248,8 +262,11 @@ fragment float4 stamp_fine_frag(StampV in [[stage_in]],
     float4 pt = paper.sample(smp, p / u.a.zw);
     // The paper texture cannot show tooth finer than a sim pixel; add it.
     pt.g = mix(pt.g, vnoise(p * 2.9 + 41.0), 0.3);
-    float c = stampContact(s, p, pt, 0.8 / u.a.x);
-    return float4(s.pigment.rgb * u.a.y * c, stampFilm(s, p, c));
+    float d = 0.0f, carry = 0.0f;
+    bool hasCarry = false;
+    float c = stampContact(s, p, pt, 0.8 / u.a.x, d, carry, hasCarry);
+    if (c <= 0.0f) discard_fragment();
+    return float4(s.pigment.rgb * u.a.y * c, stampFilm(s, p, c, d, carry, hasCarry));
 }
 
 // Plain copy, used to rescale saved detail.
@@ -344,7 +361,10 @@ fragment StampOut stamp_frag(StampV in [[stage_in]],
                              const device Stamp *stamps [[buffer(0)]],
                              texture2d<float> paper [[texture(0)]]) {
     Stamp s = stamps[in.iid];
-    float a = stampContact(s, in.pos.xy, paperAt(paper, in.pos.xy), 0.8);
+    float d = 0.0f, carry = 0.0f;
+    bool hasCarry = false;
+    float a = stampContact(s, in.pos.xy, paperAt(paper, in.pos.xy), 0.8f, d, carry, hasCarry);
+    if (a <= 0.0f) discard_fragment();
     StampOut o;
     o.wet = float4(s.pigment.rgb * 0.2, s.pigment.a) * a;
     o.dry = float4(s.pigment.rgb * 0.8, 0.0) * a;
@@ -369,7 +389,7 @@ fragment StampOut transfer_frag(FSOut in [[stage_in]],
 
 struct StepU {
     float4 a; // diffusion, pigment mobility, fibre capacity, evaporation per step
-    float4 b; // fixing per step, settle everything (0/1), max water, unused
+    float4 b; // fixing per step, settle everything (0/1), max water, step seed
 };
 
 struct StepOut {
@@ -459,10 +479,10 @@ kernel void wet_tile_step(texture2d<float> wetT [[texture(0)]], texture2d<float>
     StepOut out = stepPixel(int2(p), wetT, dryT, paper, u);
     nextWet.write(out.wet, p);
     nextDry.write(out.dry, p);
-    // Water moves at most one texel per step. Admit adjacent groups before
-    // the next step reads this output. Flags only grow between sheet clears.
+    // Water moves at most one texel per step, and only above fibre capacity.
+    // Admit adjacent groups before the next step reads this output.
     uint2 lane = p % 16;
-    if (out.wet.a > 0.0 && (any(lane == 0) || any(lane == 15))) {
+    if (out.wet.a > u.a.z && (any(lane == 0) || any(lane == 15))) {
         uint2 lo = (max(p, uint2(1)) - 1) / 16, hi = min(p + 1, size - 1) / 16;
         for (uint y = lo.y; y <= hi.y; y++)
             for (uint x = lo.x; x <= hi.x; x++)
@@ -680,23 +700,35 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
     bool hasFine = all(uv >= u.fineBounds.xy) && all(uv <= u.fineBounds.zw);
     bool hasStroke = all(uv >= u.strokeBounds.xy) && all(uv <= u.strokeBounds.zw);
     if (hasFine || hasStroke) {
-        under = 0.0;
-        for (int j = 0; j < taps; j++) {
-            for (int i = 0; i < taps; i++) {
-                float2 o = (float2(i, j) + 0.5) / float(taps) - 0.5;
-                float2 q = uv + o / u.rect.zw;
-                float4 fixed = hasFine ? fineT.sample(smp, q) : float4(0.0);
-                float4 current = hasStroke ? strokeT.sample(smp, q) : float4(0.0);
-                float clear = exp(-current.a);
-                fine += fixed.rgb * clear + current.rgb;
-                under += clear;
-                gold += 1.0 - exp(-max(0.0, -fixed.a) - current.a);
+        if (u.gold.x < 0.5f) {
+            for (int j = 0; j < taps; j++) {
+                for (int i = 0; i < taps; i++) {
+                    float2 o = (float2(i, j) + 0.5f) / float(taps) - 0.5f;
+                    float2 q = uv + o / u.rect.zw;
+                    if (hasFine) fine += fineT.sample(smp, q).rgb;
+                    if (hasStroke) fine += strokeT.sample(smp, q).rgb;
+                }
             }
+            fine *= 1.0f / float(taps * taps);
+        } else {
+            under = 0.0;
+            for (int j = 0; j < taps; j++) {
+                for (int i = 0; i < taps; i++) {
+                    float2 o = (float2(i, j) + 0.5) / float(taps) - 0.5;
+                    float2 q = uv + o / u.rect.zw;
+                    float4 fixed = hasFine ? fineT.sample(smp, q) : float4(0.0);
+                    float4 current = hasStroke ? strokeT.sample(smp, q) : float4(0.0);
+                    float clear = exp(-current.a);
+                    fine += fixed.rgb * clear + current.rgb;
+                    under += clear;
+                    gold += 1.0 - exp(-max(0.0, -fixed.a) - current.a);
+                }
+            }
+            float share = 1.0 / float(taps * taps);
+            fine *= share;
+            under *= share;
+            gold *= share;
         }
-        float share = 1.0 / float(taps * taps);
-        fine *= share;
-        under *= share;
-        gold *= share;
     }
     float3 density = (dry + wet.rgb * 1.12) * under + fine;
     // Ink piles up to an opaque film rather than darkening without limit.
@@ -711,9 +743,14 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
         if (!bare && gold < 0.98) {
             // The film is thick enough to throw a shadow on the paper beside it.
             float2 off = GOLD_LIGHT * max(0.022, 1.0 / pxCM) / cm;
-            float beside = 0.5 * (2.0 - exp(-goldFilm(fineT, strokeT, smp, uv + off))
-                                      - exp(-goldFilm(fineT, strokeT, smp, uv + off * 0.45)));
-            col *= 1.0 - 0.42 * max(0.0, beside - gold);
+            float2 pad = abs(off);
+            bool nearFine = all(uv >= u.fineBounds.xy - pad) && all(uv <= u.fineBounds.zw + pad);
+            bool nearStroke = all(uv >= u.strokeBounds.xy - pad) && all(uv <= u.strokeBounds.zw + pad);
+            if (nearFine || nearStroke) {
+                float beside = 0.5 * (2.0 - exp(-goldFilm(fineT, strokeT, smp, uv + off))
+                                          - exp(-goldFilm(fineT, strokeT, smp, uv + off * 0.45)));
+                col *= 1.0 - 0.42 * max(0.0, beside - gold);
+            }
         }
     }
     col *= through;

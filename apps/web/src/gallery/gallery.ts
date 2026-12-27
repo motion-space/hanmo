@@ -110,8 +110,12 @@ class Thumbs {
   }
 
   /** The current thumbnail of `id` has been decoded (or failed / there is none). */
-  ready(url: string | undefined) {
+  ready(ui: UI, url: string | undefined) {
     if (!url) return true;
+    const key = `thumb|${url}`;
+    if (this.readyUrls.has(url) && !ui.sprites.has(key) && !this.decoded.has(url)) {
+      this.readyUrls.delete(url);
+    }
     if (!this.readyUrls.has(url) && !this.failed.has(url)) this.decode(url);
     return this.readyUrls.has(url) || this.failed.has(url);
   }
@@ -136,6 +140,7 @@ class Thumbs {
         bm.close();
         this.decoded.delete(url);
       } else if (!this.failed.has(url)) {
+        this.readyUrls.delete(url);
         this.decode(url);
       }
     }
@@ -270,8 +275,8 @@ export class GalleryScreen {
     return this.waterfall ? { dy: 1, blur: 1, a: 0.13, radius: 4 } : { dy: 2, blur: 3, a: 0.2, radius: 6 };
   }
 
-  thumbReady(work: Artwork) {
-    return !store.incoming.has(work.id) && this.thumbs.ready(store.thumbnails.get(work.id));
+  thumbReady(ui: UI, work: Artwork) {
+    return !store.incoming.has(work.id) && this.thumbs.ready(ui, store.thumbnails.get(work.id));
   }
 
   /** The work cannot be opened, moved or changed yet: its files are still coming in, or its ink is
@@ -302,12 +307,22 @@ export class GalleryScreen {
     const W = ui.width, H = ui.height;
     if (store.loaded) {
       const live = new Set(store.works.map((w) => w.id));
+      const liveFolders = new Set(store.folders.map((f) => f.id));
       this.thumbs.prune(ui, live);
       for (const id of this.thumbShades.keys()) if (!live.has(id)) this.thumbShades.delete(id);
+      for (const mk of this.moreRects.keys()) {
+        if (mk.startsWith('card.')) {
+          const id = mk.slice(5, -5);
+          if (!live.has(id)) this.moreRects.delete(mk);
+        } else if (mk.startsWith('folder.')) {
+          const id = mk.slice(7, -5);
+          if (!liveFolders.has(id)) this.moreRects.delete(mk);
+        }
+      }
       if (this.selection.size) {
         for (const id of this.selection) if (!live.has(id)) this.selection.delete(id);
       }
-      if (this.folderID && !store.folders.some((f) => f.id === this.folderID)) this.folderID = null;
+      if (this.folderID && !liveFolders.has(this.folderID)) this.folderID = null;
     }
     const folder = this.folder;
     const works = store.worksIn(folder?.id ?? null);
@@ -553,6 +568,7 @@ export class GalleryScreen {
                   onClick: () => {
                     this.name = '';
                     this.naming = { folder: null };
+                    ui.primeFocus('g.naming.field', '');
                   },
                 },
               ]
@@ -606,7 +622,7 @@ export class GalleryScreen {
     const sp = store.incoming.has(work.id) ? null : this.thumbSprite(ui, work);
     // Its picture is still being read or decoded: a grey placeholder of its shape, which the
     // picture fades in over. (A work with no picture at all is a blank sheet of its paper.)
-    const waiting = !sp && (store.incoming.has(work.id) || !this.thumbReady(work));
+    const waiting = !sp && (store.incoming.has(work.id) || !this.thumbReady(ui, work));
     const shown = ui.spring(`${key}.pic`, waiting ? 0 : 1, { stiffness: 220, damping: 28 });
     if (shown < 0.999) ui.rect(`${key}.skel`, r, radius, { fill: this.skeletonFill(ui, look, 1 - shown) });
     if (shown > 0.001) {
@@ -738,7 +754,7 @@ export class GalleryScreen {
       handOff: 'grid.scroll',
       onClick: () => {
         if (this.selecting) {
-          if (store.incoming.has(w.id)) return;
+          if (this.busy(w)) return;
           const next = new Set(this.selection);
           if (selected) next.delete(w.id);
           else next.add(w.id);
@@ -962,6 +978,7 @@ export class GalleryScreen {
             this.name = w.title;
             this.renaming = w;
             this.menu = null;
+            ui.primeFocus('g.rename.field', w.title);
           },
         },
         ...(w.replayable
@@ -1001,6 +1018,7 @@ export class GalleryScreen {
             this.name = f.name;
             this.naming = { folder: f };
             this.menu = null;
+            ui.primeFocus('g.naming.field', f.name);
           },
         },
         { label: '删除文件夹（作品保留）', icon: 'trash', destructive: true, onClick: () => this.finish(() => store.deleteFolder(f.id)) },

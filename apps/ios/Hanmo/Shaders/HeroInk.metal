@@ -38,6 +38,7 @@ static float heroInkAt(SwiftUI::Layer layer, float2 at) {
     float2 at = position + (broad * 0.022 + fibre * 0.009 + tooth * 0.004) * scale;
 
     float ink = heroInkAt(layer, at);
+    if (ink <= 1e-5f) return half4(0.0h);
 
     // Light from above and to the left: the wet edge that faces it catches it.
     float reach = clamp(0.016 * scale, 0.75, 6.0);

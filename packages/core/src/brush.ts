@@ -6,8 +6,19 @@ export class BrushState {
   kind: BrushKind = BRUSHES[1];
   /** 粗细倍率 */
   scale = 1;
+  private _load = 0;
+  /** Optional listener invoked whenever ink load or colour on the brush changes. */
+  onChange: (() => void) | null = null;
   /** 含墨量 0…1。0.8 以上为饱墨（易涨墨），在砚边逼墨可降下来。 */
-  load = 0;
+  get load() {
+    return this._load;
+  }
+  set load(v: number) {
+    const next = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+    if (next === this._load) return;
+    this._load = next;
+    this.onChange?.();
+  }
   /** 压感灵敏度 0…1 */
   sensitivity = 0.35;
   /** 防抖强度 0…1 */
@@ -50,18 +61,21 @@ export class BrushState {
   dip(dt: number, press: number) {
     const step = Math.max(0, dt);
     const p = Math.max(0, Math.min(1, press));
-    const added = Math.min(1 - this.load, step * (0.9 + 1.6 * p));
+    const curLoad = Math.max(0, Math.min(1, this._load));
+    const added = Math.min(1 - curLoad, step * (0.9 + 1.6 * p));
     if (!(added > 0)) {
       const k = Math.min(1, step * 1.5);
       for (let i = 0; i < 3; i++) this.pigment[i] += (this.poolPigment[i] - this.pigment[i]) * k;
       this.mixMetal(this.metal + (this.poolMetal - this.metal) * k);
+      this._load = curLoad;
+      this.onChange?.();
       return;
     }
-    const total = this.load + added;
+    const total = curLoad + added;
     for (let i = 0; i < 3; i++) {
-      this.pigment[i] = (this.pigment[i] * this.load + this.poolPigment[i] * added) / Math.max(total, 1e-4);
+      this.pigment[i] = (this.pigment[i] * curLoad + this.poolPigment[i] * added) / Math.max(total, 1e-4);
     }
-    this.mixMetal((this.metal * this.load + this.poolMetal * added) / Math.max(total, 1e-4));
+    this.mixMetal((this.metal * curLoad + this.poolMetal * added) / Math.max(total, 1e-4));
     this.load = total;
   }
 

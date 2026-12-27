@@ -76,13 +76,28 @@ function dataURL(blob: Blob): Promise<string> {
   });
 }
 
+const nativeToBase64 = (Uint8Array.prototype as unknown as { toBase64?: () => string }).toBase64;
+const nativeFromBase64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
+
 function toBase64(bytes: Uint8Array): string {
+  if (typeof nativeToBase64 === 'function') return nativeToBase64.call(bytes);
   let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000) as unknown as number[]);
   return btoa(s);
 }
 
 function fromBase64(parts: string[]): Uint8Array {
+  if (typeof nativeFromBase64 === 'function') {
+    if (parts.length === 1) return nativeFromBase64.call(Uint8Array, parts[0]);
+    const chunks = parts.map((p) => nativeFromBase64.call(Uint8Array, p));
+    const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+    let o = 0;
+    for (const c of chunks) {
+      out.set(c, o);
+      o += c.byteLength;
+    }
+    return out;
+  }
   const decoded = parts.map((p) => atob(p));
   const out = new Uint8Array(decoded.reduce((n, d) => n + d.length, 0));
   let o = 0;
@@ -108,8 +123,9 @@ let storage = false;
 const unread = new Set<string>();
 const kv = new Map<string, string>();
 const docs: Record<DocStore, Map<string, { id: string }>> = { works: new Map(), folders: new Map() };
-/** The files in the file system, by key. */
-const files = new Set<string>();
+/** The files in the file system, by key -> active copy-on-write slot (0 or 1).
+ *  Slot 0 is serialized as `key` (backward-compatible), slot 1 as `key#1`. */
+const fileSlots = new Map<string, 0 | 1>();
 
 const contents: Record<string, () => unknown> = {
   'hanmo.kv': () => {
@@ -123,7 +139,7 @@ const contents: Record<string, () => unknown> = {
   },
   'hanmo.works': () => Array.from(docs.works.values()),
   'hanmo.folders': () => Array.from(docs.folders.values()),
-  'hanmo.files': () => Array.from(files),
+  'hanmo.files': () => Array.from(fileSlots.entries()).map(([k, s]) => (s === 1 ? `${k}#1` : k)),
 };
 
 /** One write at a time, in the order asked. */
@@ -189,7 +205,7 @@ const workIdOfKey = (key: string): string | null => {
 };
 const isWorkStale = (id: string | null, gen: number) => id !== null && ((workGen.get(id) ?? 0) !== gen || deletedWorks.has(id));
 
-const pathOf = (key: string) => `${root}/hanmo/${key.replace(/\//g, '.')}`;
+const pathOf = (key: string, slot: 0 | 1 = 0) => `${root}/hanmo/${key.replace(/\//g, '.')}${slot === 1 ? '.1' : ''}`;
 
 function typeOf(key: string, bytes: Uint8Array) {
   if (/\/thumb$/.test(key)) return 'image/jpeg';
@@ -197,26 +213,37 @@ function typeOf(key: string, bytes: Uint8Array) {
   return '';
 }
 
-async function writeFile(key: string, blob: Blob) {
+async function writeFile(key: string, blob: Blob, slot: 0 | 1) {
   const bytes = await bytesOf(blob);
-  const filePath = pathOf(key);
+  const targetPath = pathOf(key, slot);
   // A chunk's base64 stays within the limit too.
   const step = writeChunk > 0 ? Math.max(3, Math.floor((writeChunk * 3) / 4 / 3) * 3) : bytes.length || 1;
-  await call('writeFile', { filePath, data: toBase64(bytes.subarray(0, step)), encoding: 'base64' });
-  for (let at = step; at < bytes.length; at += step) await call('appendFile', { filePath, data: toBase64(bytes.subarray(at, at + step)), encoding: 'base64' });
+  try {
+    await call('writeFile', { filePath: targetPath, data: toBase64(bytes.subarray(0, step)), encoding: 'base64' });
+    for (let at = step; at < bytes.length; at += step) await call('appendFile', { filePath: targetPath, data: toBase64(bytes.subarray(at, at + step)), encoding: 'base64' });
+  } catch (e) {
+    try {
+      await call('unlink', { filePath: targetPath });
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw e;
+  }
 }
 
-async function readFile(key: string): Promise<Blob> {
-  const filePath = pathOf(key);
+async function readFile(key: string, slot: 0 | 1): Promise<Blob> {
+  const filePath = pathOf(key, slot);
   const parts: Uint8Array[] = [];
   if (readChunk > 0) {
     // Keep chunk byte length a multiple of 3 so base64 chunks never split 24-bit groups.
     const length = Math.max(3, Math.floor((readChunk * 3) / 4 / 3) * 3);
     for (let position = 0; ; ) {
       const { data, bytesRead, eof } = await call('readFile', { filePath, encoding: 'base64', position, length });
-      if (data) parts.push(fromBase64([data]));
-      position += bytesRead;
-      if (eof || !bytesRead) break;
+      const chunk = data ? fromBase64([data]) : new Uint8Array(0);
+      if (chunk.byteLength > 0) parts.push(chunk);
+      const stepBytes = typeof bytesRead === 'number' && bytesRead > 0 ? bytesRead : chunk.byteLength;
+      position += stepBytes;
+      if (eof || stepBytes <= 0) break;
     }
   } else {
     const { data } = await call('readFile', { filePath, encoding: 'base64' });
@@ -228,6 +255,13 @@ async function readFile(key: string): Promise<Blob> {
 // MARK: Samples: samples/manifest.js is loaded by the page, samples/<slug>.js when asked for
 
 const loading = new Map<string, Promise<SampleFiles>>();
+const sampleReads = new Map<string, number>();
+
+function dropSampleNow(slug: string) {
+  loading.delete(slug);
+  sampleReads.delete(slug);
+  if (window.HanmoSamples) delete window.HanmoSamples.files[slug];
+}
 
 function sampleFiles(slug: string): Promise<SampleFiles> {
   let p = loading.get(slug);
@@ -236,19 +270,18 @@ function sampleFiles(slug: string): Promise<SampleFiles> {
       const s = document.createElement('script');
       s.src = `./samples/${slug}.js`;
       s.onload = () => {
+        s.remove();
         const f = window.HanmoSamples?.files[slug];
         if (f) resolve(f);
         else reject(new Error(`Sample ${slug} is empty`));
       };
-      s.onerror = () => reject(new Error(`Sample ${slug} is missing`));
+      s.onerror = () => {
+        s.remove();
+        reject(new Error(`Sample ${slug} is missing`));
+      };
       document.head.appendChild(s);
       // Its text is not kept once it has been taken: a megabyte or so each.
-      const drop = () =>
-        setTimeout(() => {
-          loading.delete(slug);
-          if (window.HanmoSamples) delete window.HanmoSamples.files[slug];
-          s.remove();
-        }, 20000);
+      const drop = () => setTimeout(() => dropSampleNow(slug), 2000);
       s.addEventListener('load', drop);
       s.addEventListener('error', drop);
     });
@@ -347,7 +380,12 @@ async function boot() {
         read<Record<string, string>>('hanmo.kv', known, (o) => Object.keys(o).forEach((k) => kv.set(k, String(o[k])))),
         read<{ id: string }[]>('hanmo.works', known, (a) => a.forEach((w) => docs.works.set(w.id, w))),
         read<{ id: string }[]>('hanmo.folders', known, (a) => a.forEach((f) => docs.folders.set(f.id, f))),
-        read<string[]>('hanmo.files', known, (a) => a.forEach((k) => files.add(k))),
+        read<string[]>('hanmo.files', known, (a) =>
+          a.forEach((raw) => {
+            if (raw.endsWith('#1')) fileSlots.set(raw.slice(0, -2), 1);
+            else fileSlots.set(raw, 0);
+          }),
+        ),
       ]);
     } else {
       // Nothing can be told about what is there: nothing is written over it.
@@ -380,7 +418,7 @@ async function boot() {
     kv.delete('hanmo.samplesAdded');
     docs.works.clear();
     docs.folders.clear();
-    files.clear();
+    fileSlots.clear();
     workGen.clear();
     deletedWorks.clear();
     if (xhs) tell('这个版本的小红书还不能保存作品，这次写的字退出后不会保留。更新小红书后就可以保存了。');
@@ -438,11 +476,14 @@ export const host: Host = {
             return;
           }
           for (const key of keys) {
-            const had = files.delete(key);
-            try {
-              await call('unlink', { filePath: pathOf(key) });
-            } catch (e) {
-              if (had) console.warn('Could not remove', key, e);
+            const hadSlot = fileSlots.get(key);
+            fileSlots.delete(key);
+            for (const s of [0, 1] as const) {
+              try {
+                await call('unlink', { filePath: pathOf(key, s) });
+              } catch (e) {
+                if (hadSlot === s) console.warn('Could not remove', key, e);
+              }
             }
           }
           await Promise.all([keep('hanmo.works'), keep('hanmo.files')]);
@@ -468,51 +509,60 @@ export const host: Host = {
             await keep('hanmo.works');
             return;
           }
-          const writtenKeys: string[] = [];
+          // Copy-on-write into inactive slot (1 - prevSlot) so an out-of-space failure mid-save
+          // never truncates or corrupts the previously committed files on disk.
+          const staged: { key: string; nextSlot: 0 | 1; prevSlot: 0 | 1 | undefined }[] = [];
+          const cleanupStaged = async () => {
+            for (const item of staged) {
+              try {
+                await call('unlink', { filePath: pathOf(item.key, item.nextSlot) });
+              } catch {
+                /* ignore cleanup error */
+              }
+            }
+          };
           for (const [key, blob] of puts) {
-            if (isWorkStale(work.id, gen)) return;
-            files.delete(key);
+            if (isWorkStale(work.id, gen)) {
+              await cleanupStaged();
+              return;
+            }
+            const prevSlot = fileSlots.get(key);
+            const nextSlot: 0 | 1 = prevSlot === 0 ? 1 : 0;
             try {
-              await writeFile(key, blob);
+              await writeFile(key, blob, nextSlot);
             } catch (e) {
-              void keep('hanmo.files').catch(() => {});
+              await cleanupStaged();
               tell('保存没有成功，刚才的改动可能不会保留。请检查小红书的存储空间后重试。');
               throw e;
             }
+            staged.push({ key, nextSlot, prevSlot });
             if (isWorkStale(work.id, gen)) {
-              try {
-                await call('unlink', { filePath: pathOf(key) });
-              } catch {
-                /* cleaned up by removeWorks */
-              }
+              await cleanupStaged();
               return;
             }
-            files.add(key);
-            writtenKeys.push(key);
+          }
+          const obsoletePaths: string[] = [];
+          for (const item of staged) {
+            fileSlots.set(item.key, item.nextSlot);
+            if (item.prevSlot !== undefined && item.prevSlot !== item.nextSlot) {
+              obsoletePaths.push(pathOf(item.key, item.prevSlot));
+            }
           }
           for (const key of deletes) {
-            if (isWorkStale(work.id, gen)) return;
-            if (!files.has(key)) continue;
-            files.delete(key);
-            try {
-              await call('unlink', { filePath: pathOf(key) });
-            } catch (e) {
-              console.warn('Could not remove', key, e);
-            }
-          }
-          if (isWorkStale(work.id, gen)) {
-            for (const key of writtenKeys) {
-              files.delete(key);
-              try {
-                await call('unlink', { filePath: pathOf(key) });
-              } catch {
-                /* cleaned up by removeWorks */
-              }
-            }
-            return;
+            const prevSlot = fileSlots.get(key);
+            if (prevSlot === undefined) continue;
+            fileSlots.delete(key);
+            obsoletePaths.push(pathOf(key, prevSlot));
           }
           docs.works.set(work.id, work);
           await Promise.all([keep('hanmo.files'), keep('hanmo.works')]);
+          for (const oldPath of obsoletePaths) {
+            try {
+              await call('unlink', { filePath: oldPath });
+            } catch {
+              /* old slot file already gone */
+            }
+          }
         });
       filing = done.then(
         () => {},
@@ -522,11 +572,11 @@ export const host: Host = {
     },
     async getBlob(key) {
       if (!fs) return memory.get(key);
-      // Wait for any queued write/delete before inspecting `files` (which drops `key` mid-write).
       await filing.catch(() => {});
-      if (!files.has(key)) return undefined;
+      const slot = fileSlots.get(key);
+      if (slot === undefined) return undefined;
       try {
-        return await readFile(key);
+        return await readFile(key, slot);
       } catch (e) {
         console.warn('Could not read', key, e);
         return undefined;
@@ -546,9 +596,10 @@ export const host: Host = {
         .then(async () => {
           const out = new Map<string, Blob>();
           for (const key of keys) {
-            if (!files.has(key)) continue;
+            const slot = fileSlots.get(key);
+            if (slot === undefined) continue;
             try {
-              out.set(key, await readFile(key));
+              out.set(key, await readFile(key, slot));
             } catch (e) {
               console.warn('Could not read', key, e);
             }
@@ -564,7 +615,7 @@ export const host: Host = {
     async hasBlob(key) {
       if (!fs) return memory.has(key);
       await filing.catch(() => {});
-      return files.has(key);
+      return fileSlots.has(key);
     },
     putBlob(key, blob) {
       const wid = workIdOfKey(key);
@@ -577,25 +628,31 @@ export const host: Host = {
         .catch(() => {})
         .then(async () => {
           if (isWorkStale(wid, gen)) return;
-          // Off the list while it is half written.
-          files.delete(key);
+          const prevSlot = fileSlots.get(key);
+          const nextSlot: 0 | 1 = prevSlot === 0 ? 1 : 0;
           try {
-            await writeFile(key, blob);
+            await writeFile(key, blob, nextSlot);
           } catch (e) {
-            void keep('hanmo.files').catch(() => {});
             tell('保存没有成功，刚才的改动可能不会保留。请检查小红书的存储空间后重试。');
             throw e;
           }
           if (isWorkStale(wid, gen)) {
             try {
-              await call('unlink', { filePath: pathOf(key) });
+              await call('unlink', { filePath: pathOf(key, nextSlot) });
             } catch {
               /* cleaned up by removeWorks */
             }
             return;
           }
-          files.add(key);
+          fileSlots.set(key, nextSlot);
           await keep('hanmo.files');
+          if (prevSlot !== undefined && prevSlot !== nextSlot) {
+            try {
+              await call('unlink', { filePath: pathOf(key, prevSlot) });
+            } catch {
+              /* old slot already gone */
+            }
+          }
         });
       filing = done.then(
         () => {},
@@ -613,12 +670,15 @@ export const host: Host = {
         .catch(() => {})
         .then(async () => {
           for (const key of keys) {
-            if (!files.has(key)) continue;
-            files.delete(key);
-            try {
-              await call('unlink', { filePath: pathOf(key) });
-            } catch (e) {
-              console.warn('Could not remove', key, e);
+            const slot = fileSlots.get(key);
+            if (slot === undefined) continue;
+            fileSlots.delete(key);
+            for (const s of [0, 1] as const) {
+              try {
+                await call('unlink', { filePath: pathOf(key, s) });
+              } catch (e) {
+                if (s === slot) console.warn('Could not remove', key, e);
+              }
             }
           }
           await keep('hanmo.files');
@@ -664,8 +724,13 @@ export const host: Host = {
     async blob(path) {
       const m = /^samples\/([^/]+)\/(strokes\.bin|thumb\.jpg)$/.exec(path);
       if (!m) throw new Error(`${path} is not in the package`);
-      const f = await sampleFiles(m[1]);
-      return m[2] === 'thumb.jpg' ? new Blob([fromBase64(f.thumb) as BlobPart], { type: 'image/jpeg' }) : new Blob([fromBase64(f.strokes) as BlobPart]);
+      const slug = m[1], kind = m[2];
+      const f = await sampleFiles(slug);
+      const blob = kind === 'thumb.jpg' ? new Blob([fromBase64(f.thumb) as BlobPart], { type: 'image/jpeg' }) : new Blob([fromBase64(f.strokes) as BlobPart]);
+      const seen = (sampleReads.get(slug) ?? 0) | (kind === 'thumb.jpg' ? 1 : 2);
+      if (seen === 3) dropSampleNow(slug);
+      else sampleReads.set(slug, seen);
+      return blob;
     },
     bitmap: (path) =>
       image(`./${path}`)

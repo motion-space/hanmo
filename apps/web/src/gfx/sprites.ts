@@ -1,11 +1,15 @@
 import { ICONS } from './icons';
 
 // Text, icons and other small pictures, drawn once with Canvas 2D and kept as textures. Lettering
-// and icons are drawn in white and tinted when drawn, so one texture serves every colour.
+// and icons are drawn in white and tinted when drawn, so one texture serves every colour. Small
+// UI sprites are shelf-packed into shared 2048×2048 RGBA8 atlas textures so the Painter can batch
+// whole screens of labels, icons, and rectangles into a single instanced WebGL2 draw call.
 
 export interface Sprite {
   readonly id: number;
   tex: WebGLTexture;
+  /** Optional sub-region in a shared sprite atlas `[u0, v0, u1, v1]`. */
+  uv?: [number, number, number, number];
   /** Size in CSS px, including `pad` on every side. */
   w: number;
   h: number;
@@ -33,17 +37,33 @@ const SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans G
 
 export const fontOf = (s: TextStyle) => `${s.weight ?? 400} ${s.size}px ${s.serif ? SERIF : SANS}`;
 
+const ATLAS_SIZE = 2048;
+const ATLAS_MAX_ITEM = 512;
+const ATLAS_GUTTER = 2;
+
+interface AtlasPage {
+  tex: WebGLTexture;
+  x: number;
+  y: number;
+  rowH: number;
+  refs: number;
+}
+
 interface Entry {
   sprite: Sprite;
   bytes: number;
   used: number;
+  atlas: AtlasPage | null;
 }
 
 export class SpriteCache {
   dpr = 1;
   private entries = new Map<string, Entry>();
-  private scratch: HTMLCanvasElement | OffscreenCanvas;
-  private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  private atlases: AtlasPage[] = [];
+  private atlasScratch: HTMLCanvasElement | OffscreenCanvas;
+  private atlasCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  private largeScratch: HTMLCanvasElement | OffscreenCanvas;
+  private largeCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   private measureCtx: CanvasRenderingContext2D;
   private nextID = 1;
   private frame = 0;
@@ -54,8 +74,14 @@ export class SpriteCache {
   private measured = new Map<string, { width: number; ascent: number; descent: number }>();
 
   constructor(private gl: WebGL2RenderingContext) {
-    this.scratch = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : document.createElement('canvas');
-    this.ctx = this.scratch.getContext('2d', { willReadFrequently: false })! as CanvasRenderingContext2D;
+    const makeCanvas = (w: number, h: number) =>
+      typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : Object.assign(document.createElement('canvas'), { width: w, height: h });
+    // Resized per cache miss and uploaded directly via texSubImage2D(canvas) without getImageData,
+    // avoiding anti-fingerprinting canvas readback noise while keeping hardware premultiplication.
+    this.atlasScratch = makeCanvas(1, 1);
+    this.atlasCtx = this.atlasScratch.getContext('2d', { willReadFrequently: false })! as CanvasRenderingContext2D;
+    this.largeScratch = makeCanvas(1, 1);
+    this.largeCtx = this.largeScratch.getContext('2d', { willReadFrequently: false })! as CanvasRenderingContext2D;
     this.measureCtx = document.createElement('canvas').getContext('2d')!;
   }
 
@@ -63,9 +89,42 @@ export class SpriteCache {
     this.frame++;
   }
 
-  private upload(source: TexImageSource, w: number, h: number, existing?: WebGLTexture, mipmaps = false): WebGLTexture {
+  private allocAtlas(pw: number, ph: number): { page: AtlasPage; x: number; y: number } {
+    const slotW = pw + ATLAS_GUTTER * 2;
+    const slotH = ph + ATLAS_GUTTER * 2;
+    let page = this.atlases[this.atlases.length - 1];
+    if (page) {
+      if (page.x + slotW > ATLAS_SIZE) {
+        page.x = 0;
+        page.y += page.rowH;
+        page.rowH = 0;
+      }
+      if (page.y + slotH <= ATLAS_SIZE) {
+        const ax = page.x + ATLAS_GUTTER;
+        const ay = page.y + ATLAS_GUTTER;
+        page.x += slotW;
+        page.rowH = Math.max(page.rowH, slotH);
+        return { page, x: ax, y: ay };
+      }
+    }
     const gl = this.gl;
-    const tex = existing ?? gl.createTexture()!;
+    const tex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, ATLAS_SIZE, ATLAS_SIZE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    page = { tex, x: slotW, y: 0, rowH: slotH, refs: 0 };
+    this.atlases.push(page);
+    this.bytes += ATLAS_SIZE * ATLAS_SIZE * 4;
+    return { page, x: ATLAS_GUTTER, y: ATLAS_GUTTER };
+  }
+
+  private uploadStandalone(source: TexImageSource, mipmaps = false): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
@@ -77,15 +136,31 @@ export class SpriteCache {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    void w;
-    void h;
     return tex;
   }
 
-  private store(key: string, sprite: Sprite, bytes: number) {
-    this.entries.set(key, { sprite, bytes, used: this.frame });
+  private store(key: string, sprite: Sprite, bytes: number, atlas: AtlasPage | null) {
+    if (atlas) atlas.refs++;
+    this.entries.set(key, { sprite, bytes, used: this.frame, atlas });
     this.bytes += bytes;
     if (this.bytes > this.budget) this.evict();
+  }
+
+  private releaseEntry(e: Entry) {
+    this.bytes -= e.bytes;
+    if (e.atlas) {
+      e.atlas.refs--;
+      if (e.atlas.refs <= 0 && this.atlases.length > 1 && e.atlas !== this.atlases[this.atlases.length - 1]) {
+        const idx = this.atlases.indexOf(e.atlas);
+        if (idx >= 0) {
+          this.gl.deleteTexture(e.atlas.tex);
+          this.atlases.splice(idx, 1);
+          this.bytes -= ATLAS_SIZE * ATLAS_SIZE * 4;
+        }
+      }
+    } else {
+      this.gl.deleteTexture(e.sprite.tex);
+    }
   }
 
   private evict() {
@@ -93,9 +168,8 @@ export class SpriteCache {
     const list = [...this.entries.entries()].sort((a, b) => a[1].used - b[1].used);
     for (const [k, e] of list) {
       if (this.bytes <= this.budget * 0.7 || e.used >= this.frame - 1) break;
-      this.gl.deleteTexture(e.sprite.tex);
       this.entries.delete(k);
-      this.bytes -= e.bytes;
+      this.releaseEntry(e);
     }
   }
 
@@ -103,9 +177,8 @@ export class SpriteCache {
   drop(key: string) {
     const e = this.entries.get(key);
     if (!e) return;
-    this.gl.deleteTexture(e.sprite.tex);
-    this.bytes -= e.bytes;
     this.entries.delete(key);
+    this.releaseEntry(e);
   }
 
   /**
@@ -120,15 +193,45 @@ export class SpriteCache {
     }
     const s = this.dpr;
     const pw = Math.max(1, Math.ceil((w + 2 * pad) * s)), ph = Math.max(1, Math.ceil((h + 2 * pad) * s));
-    this.scratch.width = pw;
-    this.scratch.height = ph;
-    const ctx = this.ctx as CanvasRenderingContext2D;
+    if (pw <= ATLAS_MAX_ITEM && ph <= ATLAS_MAX_ITEM) {
+      this.atlasScratch.width = pw;
+      this.atlasScratch.height = ph;
+      const ctx = this.atlasCtx as CanvasRenderingContext2D;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, pw, ph);
+      ctx.setTransform(s, 0, 0, s, pad * s, pad * s);
+      draw(ctx);
+      ctx.restore();
+      const { page, x, y } = this.allocAtlas(pw, ph);
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, page.tex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, gl.RGBA, gl.UNSIGNED_BYTE, this.atlasScratch as TexImageSource);
+      const uv: [number, number, number, number] = [x / ATLAS_SIZE, y / ATLAS_SIZE, (x + pw) / ATLAS_SIZE, (y + ph) / ATLAS_SIZE];
+      const sprite: Sprite = { id: this.nextID++, tex: page.tex, uv, w: pw / s, h: ph / s, pad };
+      this.store(key, sprite, 0, page);
+      return sprite;
+    }
+
+    if (this.largeScratch.width < pw || this.largeScratch.height < ph) {
+      this.largeScratch.width = pw;
+      this.largeScratch.height = ph;
+    } else {
+      this.largeScratch.width = pw;
+      this.largeScratch.height = ph;
+    }
+    const ctx = this.largeCtx as CanvasRenderingContext2D;
+    ctx.save();
     ctx.setTransform(s, 0, 0, s, pad * s, pad * s);
     ctx.clearRect(-pad, -pad, w + 2 * pad, h + 2 * pad);
     draw(ctx);
-    const tex = this.upload(this.scratch, pw, ph);
+    ctx.restore();
+    const tex = this.uploadStandalone(this.largeScratch);
     const sprite: Sprite = { id: this.nextID++, tex, w: pw / s, h: ph / s, pad };
-    this.store(key, sprite, pw * ph * 4);
+    this.store(key, sprite, pw * ph * 4, null);
     return sprite;
   }
 
@@ -142,12 +245,6 @@ export class SpriteCache {
     ctx.font = fontOf(style);
     (ctx as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing = `${style.spacing ?? 0}px`;
     const m = ctx.measureText(text);
-    // Everything is laid out from the top of the text's box, and the lettering sits on a baseline
-    // `ascent` under it: so that distance has to be the same everywhere. It is the font's own where
-    // the fonts the layout was made with are there (Songti and the system's sans, on Apple's
-    // systems); where another font stands in (Android has neither), its box is higher or lower by
-    // a few pixels, and every label would sit off its button by as much. There the box of the
-    // fonts meant is used: characters lie alike about the baseline in all of them.
     const want = style.serif ? { ascent: 1.06, descent: 0.34 } : { ascent: 0.95, descent: 0.2 };
     const has = m.fontBoundingBoxAscent, hasD = m.fontBoundingBoxDescent;
     const own = has !== undefined && hasD !== undefined && Math.abs(has / style.size - want.ascent) < 0.04;
@@ -206,9 +303,9 @@ export class SpriteCache {
     const w = source.width, h = source.height;
     // Thumbnails are shown well under their size: with mipmaps they neither shimmer as they scroll
     // nor make the GPU read all over a large texture for a small picture.
-    const tex = this.upload(source, w, h, undefined, true);
+    const tex = this.uploadStandalone(source, true);
     const sprite: Sprite = { id: this.nextID++, tex, w: w / this.dpr, h: h / this.dpr, pad: 0 };
-    this.store(key, sprite, Math.ceil((w * h * 4 * 4) / 3));
+    this.store(key, sprite, Math.ceil((w * h * 4 * 4) / 3), null);
     return sprite;
   }
 
@@ -224,10 +321,15 @@ export class SpriteCache {
     return e.sprite;
   }
 
-  /** Every sprite is drawn again at the new scale when next asked for. */
+  /** Every sprite is drawn again at the new scale (or after font load) when next asked for. */
   clear() {
-    for (const e of this.entries.values()) this.gl.deleteTexture(e.sprite.tex);
+    for (const e of this.entries.values()) {
+      if (!e.atlas) this.gl.deleteTexture(e.sprite.tex);
+    }
+    for (const a of this.atlases) this.gl.deleteTexture(a.tex);
+    this.atlases = [];
     this.entries.clear();
+    this.measured.clear();
     this.bytes = 0;
   }
 }

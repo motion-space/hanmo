@@ -13,7 +13,8 @@ export const rgb = (r: number, g: number, b: number): RGB => ({ r, g, b });
 
 /** Beer–Lambert absorbance of a full-strength layer of this colour over white. */
 export function absorbance(c: RGB): Vec3 {
-  return [-Math.log(Math.max(c.r, 0.03)), -Math.log(Math.max(c.g, 0.03)), -Math.log(Math.max(c.b, 0.03))];
+  const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(v, 0.03)) : 0.03);
+  return [-Math.log(clamp01(c.r)), -Math.log(clamp01(c.g)), -Math.log(clamp01(c.b))];
 }
 
 export function cssColor(c: RGB, alpha = 1): string {
@@ -192,11 +193,12 @@ export interface GuideLayout {
 /** Where the cells lie on a sheet of this size, or null if they would be too small to see. */
 export function guideLayout(guide: GuideConfig, widthCM: number, heightCM: number): GuideLayout | null {
   const cols = Math.round(guide.cols);
-  if (!(widthCM > 0) || !(heightCM > 0) || cols <= 0) return null;
-  const m = guide.margin * Math.min(widthCM, heightCM);
+  if (!Number.isFinite(widthCM) || !Number.isFinite(heightCM) || !Number.isFinite(cols) || !(widthCM > 0) || !(heightCM > 0) || !(cols > 0)) return null;
+  const margin = Number.isFinite(guide.margin) ? Math.max(0, guide.margin) : 0;
+  const m = margin * Math.min(widthCM, heightCM);
   const iw = widthCM - 2 * m, ih = heightCM - 2 * m;
-  const gap = Math.max(0, guide.gap ?? 0);
-  let rows = Math.max(1, Math.round(guide.rows));
+  const gap = Number.isFinite(guide.gap) ? Math.max(0, guide.gap!) : 0;
+  let rows = Math.max(1, Number.isFinite(guide.rows) ? Math.round(guide.rows) : 1);
   let cw = (iw - (cols - 1) * gap) / cols;
   let ch: number;
   if (guide.fit === 'square') {
@@ -233,6 +235,7 @@ export function guideLayout(guide: GuideConfig, widthCM: number, heightCM: numbe
 /** The cell under a point given as fractions of the sheet, null in a margin or a gap. */
 export function guideCellAt(l: GuideLayout, px: number, py: number): { col: number; row: number } | null {
   const pw = l.cellW + l.gapW, ph = l.cellH + l.gapH;
+  if (!Number.isFinite(px) || !Number.isFinite(py) || !(pw > 0) || !(ph > 0)) return null;
   const c = Math.floor((px - l.x) / pw), r = Math.floor((py - l.y) / ph);
   if (c < 0 || r < 0 || c >= l.cols || r >= l.rows) return null;
   if (px - l.x - c * pw > l.cellW || py - l.y - r * ph > l.cellH) return null;
@@ -344,11 +347,21 @@ export function fitCopybook(pixelW: number, pixelH: number, sheetWidthCM: number
 
 /** Keeps a copybook where it can still be seen and got hold of. */
 export function clampCopybook(c: Copybook): Copybook {
-  const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
+  const clamp = (v: number, a: number, b: number, fallback: number) => (Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : fallback);
   // Within half a turn either way.
   const turn = Math.PI * 2;
-  const rotation = ((((c.rotation + Math.PI) % turn) + turn) % turn) - Math.PI;
-  return { ...c, cx: clamp(c.cx, 0, 1), cy: clamp(c.cy, 0, 1), width: clamp(c.width, COPYBOOK_MIN_WIDTH, COPYBOOK_MAX_WIDTH), rotation, opacity: clamp(c.opacity, 0, 1) };
+  const rawRot = Number.isFinite(c.rotation) ? c.rotation : 0;
+  const rotation = ((((rawRot + Math.PI) % turn) + turn) % turn) - Math.PI;
+  const aspect = Number.isFinite(c.aspect) && c.aspect > 0 ? c.aspect : 1;
+  return {
+    ...c,
+    cx: clamp(c.cx, 0, 1, 0.5),
+    cy: clamp(c.cy, 0, 1, 0.5),
+    width: clamp(c.width, COPYBOOK_MIN_WIDTH, COPYBOOK_MAX_WIDTH, 0.5),
+    aspect,
+    rotation,
+    opacity: clamp(c.opacity, 0, 1, 0.5),
+  };
 }
 
 // MARK: Brush
@@ -460,7 +473,8 @@ export function newArtwork(title: string, paperID: string, size: PaperSize, guid
  * browsers get a smaller budget since six RGBA16F textures of this size are kept.
  */
 export function simulationSize(widthCM: number, heightCM: number, maxPixels = 4_200_000, maxSide = Infinity) {
-  const w = Math.max(1, widthCM), h = Math.max(1, heightCM);
+  const w = Number.isFinite(widthCM) && widthCM > 0 ? Math.max(1, widthCM) : 33;
+  const h = Number.isFinite(heightCM) && heightCM > 0 ? Math.max(1, heightCM) : 33;
   const ppc = Math.min(40, Math.sqrt(maxPixels / (w * h)), maxSide / Math.max(w, h));
   return { width: Math.max(1, Math.round(w * ppc)), height: Math.max(1, Math.round(h * ppc)), pxPerCM: ppc };
 }

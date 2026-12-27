@@ -249,11 +249,16 @@ export class DeskScreen {
 
   // MARK: Copybook
 
-  /** Puts a copybook's picture on the sheet. */
+  /** Puts a copybook's picture on the sheet (using WebGL unpack premultiplication for Chrome 61 compatibility). */
   private async showCopybook(picture: Blob) {
-    const bitmap = await createImageBitmap(picture, { premultiplyAlpha: 'premultiply' });
-    if (!this.disposed) this.paper.setCopybookImage(bitmap);
-    bitmap.close();
+    const url = URL.createObjectURL(picture);
+    try {
+      const bitmap = await host.bitmapFromURL(url);
+      if (!this.disposed) this.paper.setCopybookImage(bitmap, true);
+      bitmap.close();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
     this.hooks.invalidate();
   }
 
@@ -264,8 +269,9 @@ export class DeskScreen {
       this.copybookFailed = false;
       this.hooks.invalidate();
       void (async () => {
+        const fileURL = URL.createObjectURL(file);
         try {
-          const source = await createImageBitmap(file);
+          const source = await host.bitmapFromURL(fileURL);
           const k = Math.min(1, COPYBOOK_MAX_SIDE / Math.max(source.width, source.height));
           const w = Math.max(1, Math.round(source.width * k)), h = Math.max(1, Math.round(source.height * k));
           const canvas = document.createElement('canvas');
@@ -282,10 +288,10 @@ export class DeskScreen {
           const next = { ...this.artwork, copybook: fitCopybook(w, h, this.artwork.widthCM, this.artwork.heightCM), updatedAt: Date.now() };
           if (!this.ephemeral) {
             await store.saveCopybook(next, picture);
-            store.update(next);
+            void store.update(next);
           }
-          await this.showCopybook(picture);
           if (this.disposed) return;
+          this.paper.setCopybookImage(canvas, true);
           this.artwork = next;
           this.paper.setCopybook(next.copybook ?? null);
           this.markMetaDirty(true);
@@ -294,6 +300,8 @@ export class DeskScreen {
         } catch (e) {
           console.warn('Copybook not read', e);
           this.copybookFailed = true;
+        } finally {
+          URL.revokeObjectURL(fileURL);
         }
         this.readingCopybook = false;
         this.hooks.invalidate();
@@ -312,8 +320,8 @@ export class DeskScreen {
     this.artwork = next;
     this.paper.setCopybook(null);
     if (!this.ephemeral) {
-      void store.saveCopybook(next, null);
-      store.update(next);
+      void store.saveCopybook(next, null).catch(() => {});
+      void store.update(next);
     }
     this.markMetaDirty(true);
   }

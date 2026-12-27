@@ -2,20 +2,9 @@
 // tip up and to the left like a pointer, its tip on the point it writes at. It shows the hair of
 // the brush, how much ink it holds and the ink's colour.
 //
-// It is held above the paper: its shadow falls away from it, further for the parts higher up.
-// Pressed onto the paper the shadow closes in under the tip, and the hairs give, just as the
-// stroke engine lays them: the brush comes down where the line is being drawn (the engine's
-// root, which runs a little behind the hand), the hairs splay and shorten with the pressure, and
-// the harder it is pressed the more of the tuft lies flat on the paper, back along the line the
-// way the engine's tip trails, so the drawn tip lies on the ink it leaves.
-// Pushed into a bowl the brush goes in under the surface and bends the same way, dragged through
-// the ink behind the hand, its hairs opening a little as they drink; out of the liquid they
-// gather to a point again.
-// A pen draws with its own tip, so it gets none of this.
-//
-// It is a small canvas of its own over the page rather than a CSS cursor: CSS cursors are capped
-// at 128 px, are slow to change as the ink runs down, and place their hot spot differently from
-// browser to browser.
+// Rendered on a WebGL2 curved spine triangle-strip mesh + analytical Gaussian shadow (with automatic
+// Canvas 2D fallback if WebGL2 is unavailable), coalesced to requestAnimationFrame while CSS
+// translation updates immediately on pointer events.
 import type { BrushKind } from '@hanmo/core';
 import { brushMetrics, drawBrushHead } from './brushHead';
 
@@ -33,66 +22,435 @@ const PLAIN_SCALE = 0.82;
  * catches the upper side of the brush, and across the brush rather than along it.
  */
 const LIGHT: [number, number] = [-0.35, 0.94];
+const SPINE_STEPS = 56;
 
 export interface BrushCursorLook {
   kind: BrushKind;
   ink: [number, number, number];
   load: number;
-  /**
-   * The widest stroke the brush lays, CSS px on the sheet as it lies: the head is drawn to the
-   * same scale, so what it presses out matches the ink. 0 when not known.
-   */
   maxWidth: number;
 }
 
-/** As PaperScene.brushPose: pressure 0–1, and the root and tip of the hairs in the page, CSS px. */
 export interface BrushPose {
   press: number;
   root: { x: number; y: number };
   tip: { x: number; y: number };
-  /** Width of the footprint at the root. */
   width: number;
 }
 
 interface State {
-  /** 1 held above the paper, 0 with the tip on it. */
   height: number;
   press: number;
-  /** Where the tip lies from the root, CSS px in the brush's own frame (x along it towards the handle). */
   trailX: number;
   trailY: number;
-  /** Width the hairs are pressed out to at the root, CSS px; 0 off the sheet. */
   width: number;
-  /** 0 gathered to a point, 1 opened out drinking ink in a bowl. */
   spread: number;
-  /** 0 in the air, 1 pushed down under the surface of a bowl. */
   under: number;
 }
 
-/** The head drawn flat, tip to the left, with room round it for the hairs to bend into. */
 interface Head {
   key: string;
   shapeKey: string;
   canvas: HTMLCanvasElement;
   w: number;
   h: number;
-  /** The tip, and the length of the tuft. */
   tipX: number;
   cy: number;
   tuft: number;
-  /** Across the tuft at its fullest, CSS px. */
   diameter: number;
   softness: number;
-  /** How wide the head is drawn at each column of `canvas`, device px. */
   profile: Float32Array;
+}
+
+const SHADOW_SPIRAL_GLSL = (() => {
+  const pts: { x: number; y: number; w: number }[] = [];
+  let wsum = 0;
+  for (let i = 0; i < 24; i++) {
+    const fi = i + 0.5;
+    const r = Math.sqrt(fi / 24) * 2.5;
+    const a = fi * 2.39996;
+    const w = Math.exp(-0.5 * r * r);
+    pts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r, w });
+    wsum += w;
+  }
+  return `const vec3 SH_SPIRAL[24] = vec3[24](${pts.map((p) => `vec3(${p.x.toFixed(7)}, ${p.y.toFixed(7)}, ${(p.w / wsum).toFixed(7)})`).join(', ')});`;
+})();
+
+const STRIP_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 aPosUV; // x, y in bent px (y down); u, v in headTex
+uniform vec2 uBentPx;
+out vec2 vUV;
+void main() {
+  vUV = aPosUV.zw;
+  // Map y=0 (top of bent) to v=0 of bentTex, y=uBentPx.y (bottom) to v=1.
+  gl_Position = vec4(aPosUV.x / uBentPx.x * 2.0 - 1.0, aPosUV.y / uBentPx.y * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const STRIP_FS = `#version 300 es
+precision highp float;
+in vec2 vUV;
+uniform sampler2D uHead;
+out vec4 outColor;
+void main() {
+  outColor = texture(uHead, vUV);
+}`;
+
+const COMP_VS = `#version 300 es
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const COMP_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uBent;
+uniform vec4 uCanvas;     // canvasW, canvasH (device px), dpr, scale s
+uniform vec4 uFrame;      // hot.x, hot.y, tx, ty (all CSS px)
+uniform vec4 uBentDim;    // bwCSS, bhCSS, bwPx, 0
+uniform vec4 uThrow;      // 1 / (1 + lx*k), ly*k, lx*z0, ly*z0
+uniform vec4 uShadow;     // sigmaPx, shadowAlpha, 0, 0
+uniform vec4 uSubmerge;   // sink (under), xe, soft, wickLen (all in bent device px)
+uniform vec4 uWetInk;     // premul target rgb, maxAlpha; uSubWater in uBentDim.w
+out vec4 outColor;
+
+${SHADOW_SPIRAL_GLSL}
+
+const float C_ANG = ${COS.toFixed(8)};
+const float S_ANG = ${SIN.toFixed(8)};
+
+vec4 sampleBent(vec2 uv) {
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0);
+  vec4 col = texture(uBent, uv);
+  float sink = uSubmerge.x;
+  if (sink > 0.01 && col.a > 0.0) {
+    float bx = uv.x * uBentDim.z;
+    float xe = uSubmerge.y, soft = uSubmerge.z, wick = uSubmerge.w;
+    bool water = uBentDim.w > 0.5;
+    if (bx >= xe - soft && bx <= xe + wick) {
+      float wt = 1.0 - clamp((bx - xe) / max(wick, 1e-3), 0.0, 1.0);
+      float wa = uWetInk.a * wt;
+      col.rgb = col.rgb * (1.0 - wa) + uWetInk.rgb * (wa * col.a);
+    }
+    if (water && bx <= xe) {
+      float ca = 0.22 * sink;
+      col.rgb = col.rgb * (1.0 - ca) + vec3(170.0 / 255.0, 205.0 / 255.0, 214.0 / 255.0) * (ca * col.a);
+    }
+    if (bx <= xe + soft * 0.4) {
+      float dt = 1.0 - clamp((bx - (xe - soft)) / max(1.4 * soft, 1e-3), 0.0, 1.0);
+      float keep = water ? 0.5 : 0.03;
+      col *= 1.0 - (1.0 - keep) * sink * dt;
+    }
+  }
+  return col;
+}
+
+vec2 toBrushCSS(vec2 fp) {
+  vec2 rel = fp / uCanvas.z - uFrame.xy;
+  return vec2(rel.x * C_ANG + rel.y * S_ANG, -rel.x * S_ANG + rel.y * C_ANG) / uCanvas.w;
+}
+
+vec2 toShadowUV(vec2 fp) {
+  vec2 b = toBrushCSS(fp);
+  float sx = (b.x - uThrow.z) * uThrow.x;
+  float sy = b.y - uThrow.w - uThrow.y * sx;
+  return (vec2(sx, sy) + uFrame.zw) / uBentDim.xy;
+}
+
+void main() {
+  vec2 fp = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y);
+  vec2 uvB = (toBrushCSS(fp) + uFrame.zw) / uBentDim.xy;
+  vec4 fg = sampleBent(uvB);
+
+  vec2 uvS0 = toShadowUV(fp);
+  float sigma = uShadow.x;
+  vec2 padUV = vec2(sigma * 2.8) / max(uBentDim.xy * uCanvas.z, vec2(1.0));
+  vec4 sh = vec4(0.0);
+  if (all(greaterThanEqual(uvS0, -padUV)) && all(lessThanEqual(uvS0, vec2(1.0) + padUV))) {
+    vec2 duvX = toShadowUV(fp + vec2(1.0, 0.0)) - uvS0;
+    vec2 duvY = toShadowUV(fp + vec2(0.0, 1.0)) - uvS0;
+    float aSum = 0.0;
+    for (int i = 0; i < 24; i++) {
+      vec3 sp = SH_SPIRAL[i];
+      vec2 off = (duvX * sp.x + duvY * sp.y) * sigma;
+      aSum += sampleBent(uvS0 + off).a * sp.z;
+    }
+    float sa = aSum * uShadow.y;
+    sh = vec4(vec3(28.0 / 255.0, 18.0 / 255.0, 10.0 / 255.0) * sa, sa);
+  }
+  outColor = fg + sh * (1.0 - fg.a);
+}`;
+
+class BrushGL {
+  private stripProg: WebGLProgram;
+  private compProg: WebGLProgram;
+  private stripVAO: WebGLVertexArrayObject;
+  private emptyVAO: WebGLVertexArrayObject;
+  private stripVBO: WebGLBuffer;
+  private headTex: WebGLTexture;
+  private bentTex: WebGLTexture | null = null;
+  private bentFBO: WebGLFramebuffer | null = null;
+  private bentW = 0;
+  private bentH = 0;
+  private uploadedHeadKey = '';
+  private verts = new Float32Array((SPINE_STEPS + 3) * 2 * 4);
+  private locs = new Map<string, WebGLUniformLocation | null>();
+
+  private constructor(private gl: WebGL2RenderingContext) {
+    const compile = (type: number, src: string) => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? 'shader');
+      return s;
+    };
+    const link = (vs: string, fs: string) => {
+      const p = gl.createProgram()!;
+      const v = compile(gl.VERTEX_SHADER, vs), f = compile(gl.FRAGMENT_SHADER, fs);
+      gl.attachShader(p, v);
+      gl.attachShader(p, f);
+      gl.linkProgram(p);
+      gl.deleteShader(v);
+      gl.deleteShader(f);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? 'link');
+      return p;
+    };
+    this.stripProg = link(STRIP_VS, STRIP_FS);
+    this.compProg = link(COMP_VS, COMP_FS);
+    this.stripVAO = gl.createVertexArray()!;
+    this.emptyVAO = gl.createVertexArray()!;
+    this.stripVBO = gl.createBuffer()!;
+    this.headTex = gl.createTexture()!;
+
+    gl.bindVertexArray(this.stripVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.stripVBO);
+    gl.bufferData(gl.ARRAY_BUFFER, this.verts.byteLength, gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  static create(canvas: HTMLCanvasElement): BrushGL | null {
+    try {
+      const gl = canvas.getContext('webgl2', {
+        alpha: true,
+        premultipliedAlpha: true,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: true,
+      });
+      if (!gl) return null;
+      return new BrushGL(gl);
+    } catch {
+      return null;
+    }
+  }
+
+  private loc(prog: WebGLProgram, tag: string, name: string) {
+    const key = `${tag}:${name}`;
+    if (!this.locs.has(key)) this.locs.set(key, this.gl.getUniformLocation(prog, name));
+    return this.locs.get(key)!;
+  }
+
+  ensureBent(w: number, h: number) {
+    if (this.bentTex && this.bentW === w && this.bentH === h) return;
+    const gl = this.gl;
+    if (this.bentTex) gl.deleteTexture(this.bentTex);
+    if (this.bentFBO) gl.deleteFramebuffer(this.bentFBO);
+    this.bentW = w;
+    this.bentH = h;
+    this.bentTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.bentTex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.bentFBO = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bentFBO);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.bentTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  render(
+    canvas: HTMLCanvasElement,
+    head: Head,
+    look: BrushCursorLook,
+    n: State,
+    dpr: number,
+    margin: { x: number; y: number },
+    hot: { x: number; y: number },
+    water: boolean,
+    room: number,
+    shadowHeight: (height: number, press: number, along: number) => number,
+  ): boolean {
+    const gl = this.gl;
+    if (gl.isContextLost() || !this.bentFBO || !this.bentTex) return false;
+    if (this.uploadedHeadKey !== head.key) {
+      this.uploadedHeadKey = head.key;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.headTex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, head.canvas);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+
+    const cw = head.canvas.width, ch = head.canvas.height;
+    const tipX = head.tipX * dpr, cy = head.cy * dpr, tuft = head.tuft * dpr;
+    const ox = margin.x * dpr + tipX, oy = margin.y * dpr + cy;
+    const tx = n.trailX * dpr, ty = n.trailY * dpr;
+    const trail = Math.hypot(tx, ty);
+    const lay = Math.min(0.75, trail / tuft);
+    const uc = 1 - lay;
+    const shorten = n.press * (0.14 + 0.1 * head.softness);
+    const ferrule = uc * tuft * (1 - shorten);
+    const splay = n.press * (0.22 + 0.4 * head.softness);
+    const wide = n.width * dpr * 1.12 * (1 + 0.15 * n.spread);
+    const fit = Math.min(1, wide / 1.5);
+    const qx = -0.5 * Math.max(0, -tx) - 0.15 * trail;
+    const rootX = tipX + tuft;
+
+    const v = this.verts;
+    let o = 0;
+    const emit = (cx: number, cyPos: number, nx: number, ny: number, uTex: number) => {
+      v[o++] = cx - nx * cy;
+      v[o++] = cyPos - ny * cy;
+      v[o++] = uTex;
+      v[o++] = 0;
+      v[o++] = cx + nx * (ch - cy);
+      v[o++] = cyPos + ny * (ch - cy);
+      v[o++] = uTex;
+      v[o++] = 1;
+    };
+
+    // Straight handle end -> ferrule (u = 0).
+    emit(ox + ferrule + (cw - rootX), oy, 0, 1, 1);
+    let lastDX = 1, lastDY = 0, lastSY = 1, lastPX = 0, lastPY = 0;
+    for (let i = 0; i <= SPINE_STEPS; i++) {
+      const u = i / SPINE_STEPS;
+      let px: number, py: number, dx: number, dy: number;
+      if (u <= uc || lay < 1e-3) {
+        const t = uc > 0 ? u / uc : 1;
+        px = ferrule * (1 - t);
+        py = 0;
+        dx = 1;
+        dy = 0;
+      } else {
+        const t = (u - uc) / lay;
+        px = 2 * t * (1 - t) * qx + t * t * tx;
+        py = t * t * ty;
+        dx = -(2 * (1 - t) * qx + 2 * t * (tx - qx));
+        dy = -(2 * t * ty);
+        const l = Math.hypot(dx, dy);
+        if (l < 1e-3) (dx = 1), (dy = 0);
+        else (dx /= l), (dy /= l);
+      }
+      let sy = 1 + splay * Math.pow(u, 1.3) * (1 - 0.35 * u * u);
+      if (fit > 0) {
+        const colIdx = Math.min(cw - 1, Math.max(0, Math.round(tipX + (1 - u) * tuft)));
+        const own = Math.max(0.5, head.profile[colIdx] ?? 0);
+        let want: number;
+        if (u <= uc || lay < 1e-3) {
+          const t = uc > 0 ? u / uc : 1;
+          const k = t * t * (3 - 2 * t);
+          want = own + (wide - own) * k;
+        } else {
+          want = wide * (0.06 + 0.94 * Math.pow(1 - (u - uc) / lay, 1.2));
+        }
+        sy += (Math.min(6, Math.max(0.2, want / own)) - sy) * fit;
+      }
+      emit(ox + px, oy + py, -dy * sy, dx * sy, (tipX + (1 - u) * tuft) / cw);
+      lastDX = dx;
+      lastDY = dy;
+      lastSY = sy;
+      lastPX = px;
+      lastPY = py;
+    }
+    // Tip overhang [0 .. tipX] extending past u = 1.
+    emit(ox + lastPX - lastDX * tipX, oy + lastPY - lastDY * tipX, -lastDY * lastSY, lastDX * lastSY, 0);
+
+    // Pass 1: Render curved spine strip into bentFBO.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bentFBO);
+    gl.viewport(0, 0, this.bentW, this.bentH);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.stripProg);
+    gl.uniform2f(this.loc(this.stripProg, 's', 'uBentPx'), this.bentW, this.bentH);
+    gl.uniform1i(this.loc(this.stripProg, 's', 'uHead'), 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.headTex);
+    gl.bindVertexArray(this.stripVAO);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.stripVBO);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, v, 0, o);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, o >> 2);
+
+    // Pass 2: Composite blurred shadow + bent brush onto cursor canvas.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.compProg);
+    const s = 1 + 0.04 * n.height;
+    const tipCSSX = margin.x + head.tipX, tipCSSY = margin.y + head.cy;
+    const bwCSS = this.bentW / dpr, bhCSS = this.bentH / dpr;
+    const lx = LIGHT[0] * COS + LIGHT[1] * SIN, ly = -LIGHT[0] * SIN + LIGHT[1] * COS;
+    const z0 = shadowHeight(n.height, n.press, 0) / s;
+    const k = shadowHeight(n.height, n.press, 1) - shadowHeight(n.height, n.press, 0);
+
+    const sink = n.under;
+    const xe = ox + Math.min(tuft * (0.1 + 0.2 * n.press), Math.max(0, room - 3) * dpr) * sink;
+    const soft = Math.max(3 * dpr, tuft * 0.08);
+    const wickLen = tuft * 0.16;
+    const wetR = water ? 20 / 255 : look.ink[0] * 0.9;
+    const wetG = water ? 24 / 255 : look.ink[1] * 0.9;
+    const wetB = water ? 26 / 255 : look.ink[2] * 0.9;
+    const wetA = (water ? 0.28 : 0.6) * sink;
+
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uCanvas'), canvas.width, canvas.height, dpr, s);
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uFrame'), hot.x, hot.y, tipCSSX, tipCSSY);
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uBentDim'), bwCSS, bhCSS, this.bentW, water ? 1 : 0);
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uThrow'), 1 / (1 + lx * k), ly * k, lx * z0, ly * z0);
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uShadow'), (0.9 + 3.2 * n.height) * dpr, 0.34 - 0.1 * n.height, 0, 0);
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uSubmerge'), sink, xe, soft, wickLen);
+    gl.uniform4f(this.loc(this.compProg, 'c', 'uWetInk'), wetR, wetG, wetB, wetA);
+    gl.uniform1i(this.loc(this.compProg, 'c', 'uBent'), 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.bentTex);
+    gl.bindVertexArray(this.emptyVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    return true;
+  }
+
+  dispose() {
+    const gl = this.gl;
+    if (this.bentTex) gl.deleteTexture(this.bentTex);
+    if (this.bentFBO) gl.deleteFramebuffer(this.bentFBO);
+    gl.deleteTexture(this.headTex);
+    gl.deleteBuffer(this.stripVBO);
+    gl.deleteVertexArray(this.stripVAO);
+    gl.deleteVertexArray(this.emptyVAO);
+    gl.deleteProgram(this.stripProg);
+    gl.deleteProgram(this.compProg);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }
 }
 
 export class BrushCursor {
   private canvas = document.createElement('canvas');
-  private ctx = this.canvas.getContext('2d')!;
-  /** The head bent into its pose, and its shadow. */
-  private bent = document.createElement('canvas');
-  private shade = document.createElement('canvas');
+  private glRenderer: BrushGL | null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  /** Fallback 2D canvases (only resized/used when WebGL2 context is unavailable). */
+  private bent: HTMLCanvasElement | null = null;
+  private shade: HTMLCanvasElement | null = null;
   /** Room in `bent` round the head, CSS px. */
   private margin = { x: 0, y: 0 };
   private head: Head | null = null;
@@ -105,40 +463,82 @@ export class BrushCursor {
   private at = { x: 0, y: 0 };
   private now: State = { height: 1, press: 0, trailX: 0, trailY: 0, width: 0, spread: 0, under: 0 };
   private target: State = { height: 1, press: 0, trailX: 0, trailY: 0, width: 0, spread: 0, under: 0 };
-  /** The stroke engine has the brush on the paper. */
   private writing = false;
-  /** The brush is pushed into a bowl; its tip, dragged through the ink behind it, in the page. */
   private soaking: { tip: { x: number; y: number }; press: number } | null = null;
-  /** The bowl it was last pushed into holds clear water. */
   private water = false;
-  /** How far up the brush from the tip the surface may lie and still be over the liquid, CSS px. */
   private room = Infinity;
   private drawn = '';
   private raf = 0;
+  private paintRaf = 0;
   private lastT = 0;
 
   constructor(private dpr = devicePixelRatio || 1) {
-    const s = this.canvas.style;
-    s.position = 'fixed';
-    s.left = '0';
-    s.top = '0';
-    s.pointerEvents = 'none';
-    s.zIndex = '10';
-    s.display = 'none';
-    s.willChange = 'transform';
+    this.styleCanvas(this.canvas);
+    this.glRenderer = BrushGL.create(this.canvas);
+    if (this.glRenderer) {
+      this.ctx = null;
+      this.canvas.addEventListener('webglcontextlost', this.onContextLost);
+    } else {
+      this.fallbackTo2D(false);
+    }
     document.body.appendChild(this.canvas);
     addEventListener('pointerout', this.onOut);
     addEventListener('blur', this.hide);
   }
 
+  private styleCanvas(c: HTMLCanvasElement) {
+    const s = c.style;
+    s.position = 'fixed';
+    s.left = '0';
+    s.top = '0';
+    s.pointerEvents = 'none';
+    s.zIndex = '10';
+    s.display = this.shown ? 'block' : 'none';
+    s.willChange = 'transform';
+  }
+
+  private onContextLost = (e: Event) => {
+    e.preventDefault();
+    this.fallbackTo2D(true);
+    if (this.shown) this.redraw();
+  };
+
+  /** Replaces a WebGL-bound canvas with a fresh 2D canvas if shader link fails or WebGL context is lost. */
+  private fallbackTo2D(inDOM: boolean) {
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.glRenderer?.dispose();
+    this.glRenderer = null;
+    let ctx = this.canvas.getContext('2d');
+    if (!ctx) {
+      const prev = this.canvas;
+      const next = document.createElement('canvas');
+      next.width = prev.width;
+      next.height = prev.height;
+      this.styleCanvas(next);
+      next.style.width = prev.style.width;
+      next.style.height = prev.style.height;
+      next.style.transform = prev.style.transform;
+      if (inDOM && prev.parentNode) prev.parentNode.replaceChild(next, prev);
+      this.canvas = next;
+      ctx = next.getContext('2d');
+    }
+    this.ctx = ctx;
+    if (!this.bent) this.bent = document.createElement('canvas');
+    if (!this.shade) this.shade = document.createElement('canvas');
+    this.drawn = '';
+    if (this.head) this.layOut(this.head);
+  }
+
   dispose() {
     cancelAnimationFrame(this.raf);
+    cancelAnimationFrame(this.paintRaf);
     removeEventListener('pointerout', this.onOut);
     removeEventListener('blur', this.hide);
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.glRenderer?.dispose();
     this.canvas.remove();
   }
 
-  /** Leaving the window takes the brush away. */
   private onOut = (e: PointerEvent) => {
     if (!e.relatedTarget) this.hide();
   };
@@ -149,23 +549,18 @@ export class BrushCursor {
     this.head = null;
     this.profiles.clear();
     this.drawn = '';
-    if (this.shown) this.redraw();
+    if (this.shown) this.scheduleRedraw();
   }
 
   /** What brush is in the hand, and how it is loaded. Cheap to call every frame. */
   setLook(look: BrushCursorLook) {
     this.look = look;
-    if (this.shown) this.redraw();
+    if (this.shown) this.scheduleRedraw();
   }
 
-  /**
-   * How the brush lies on the paper, null while it is off it. While on it, the brush is drawn at
-   * the engine's root rather than under the pointer. Cheap to call every frame.
-   */
   setPose(pose: BrushPose | null) {
     const t = this.target;
     if (!pose) {
-      // Off the sheet the hairs spring back; what presses them in a bowl is up to show().
       if (this.writing) {
         this.writing = false;
         t.press = 0;
@@ -180,35 +575,29 @@ export class BrushCursor {
     t.press = Math.min(1, Math.max(0, pose.press));
     let vx = pose.tip.x - pose.root.x, vy = pose.tip.y - pose.root.y;
     if (head) {
-      // No more hair can lie on the paper than the tuft has.
       const l = Math.hypot(vx, vy), most = head.tuft * 0.7;
       if (l > most) (vx *= most / l), (vy *= most / l);
     }
-    // Into the brush's frame.
     t.trailX = vx * COS + vy * SIN;
     t.trailY = -vx * SIN + vy * COS;
     t.width = Math.max(0, pose.width);
-    // The engine has already smoothed these: follow them exactly, so the tip stays on the ink.
     this.now.width = t.width;
     this.now.press = t.press;
     this.now.trailX = t.trailX;
     this.now.trailY = t.trailY;
-    this.at = { ...pose.root };
+    this.at.x = pose.root.x;
+    this.at.y = pose.root.y;
     if (this.shown) {
-      this.redraw();
       this.place();
+      this.scheduleRedraw();
     }
     this.animate();
   }
 
-  /**
-   * The pointer at (x, y) in the page, CSS px; `pressed` while it holds the brush down, `press`
-   * hard (on the sheet the stroke engine says instead).
-   */
   show(x: number, y: number, pressed: boolean, press = 0) {
-    // While the engine (or a bowl) has the brush down, it says where it is and how hard it presses.
     if (!this.writing && !this.soaking) {
-      this.at = { x, y };
+      this.at.x = x;
+      this.at.y = y;
       this.target.press = pressed ? press : 0;
     }
     this.target.height = pressed ? 0 : 1;
@@ -216,18 +605,16 @@ export class BrushCursor {
     if (!this.shown) {
       this.shown = true;
       this.canvas.style.display = 'block';
-      // Coming back into view, the brush is where it should be at once.
       this.now = { ...this.target };
+      // Draw immediately on first reveal so hot-spot and size are laid out before showing.
+      this.redraw();
+    } else {
+      this.place();
+      this.scheduleRedraw();
     }
-    this.redraw();
-    this.place();
     this.animate();
   }
 
-  /**
-   * The brush pushed into a bowl at (x, y) in the page, `press` hard, or lifted out of it (null).
-   * Call it as the pointer moves; the hairs go on moving between calls.
-   */
   soak(at: { x: number; y: number } | null, press = 0.6, where: { water: boolean; under: number; room?: number } = { water: false, under: 1 }) {
     const t = this.target;
     if (!at) {
@@ -239,25 +626,23 @@ export class BrushCursor {
       }
       return;
     }
-    if (!this.soaking) this.soaking = { tip: { ...at }, press };
+    if (!this.soaking) this.soaking = { tip: { x: at.x, y: at.y }, press };
     this.soaking.press = press;
-    this.at = { ...at };
+    this.at.x = at.x;
+    this.at.y = at.y;
     t.height = 0;
-    // Only under the surface do the hairs drink and open; on the wall they are just pressed.
-    // How far under goes from 0 at the edge of the liquid to 1 well inside it.
     this.water = where.water;
     this.room = where.room ?? Infinity;
     t.under = Math.min(1, Math.max(0, where.under));
     t.spread = t.under;
     this.stepSoak(0);
     if (this.shown) {
-      this.redraw();
       this.place();
+      this.scheduleRedraw();
     }
     this.animate();
   }
 
-  /** Drags the tip through the ink behind the hand, on a leash as long as the hairs allow. */
   private stepSoak(dt: number) {
     const s = this.soaking, head = this.head;
     if (!s || !head) return;
@@ -272,7 +657,6 @@ export class BrushCursor {
       s.tip.x = this.at.x + vx;
       s.tip.y = this.at.y + vy;
     }
-    // Pushed down onto the floor of the bowl, the hairs fold over and lie on along the brush.
     const fold = head.tuft * 0.24 * s.press;
     vx -= COS * fold;
     vy -= SIN * fold;
@@ -280,7 +664,6 @@ export class BrushCursor {
     t.press = s.press;
     t.trailX = vx * COS + vy * SIN;
     t.trailY = -vx * SIN + vy * COS;
-    // Only in the liquid do the hairs open out; pressed on the wall they keep together.
     t.width = head.diameter * (1 + 0.3 * head.softness) * t.under;
   }
 
@@ -290,38 +673,48 @@ export class BrushCursor {
     this.shown = false;
     this.canvas.style.display = 'none';
     cancelAnimationFrame(this.raf);
+    cancelAnimationFrame(this.paintRaf);
     this.raf = 0;
+    this.paintRaf = 0;
   };
 
   private place() {
-    this.canvas.style.transform = `translate(${this.at.x - this.hot.x}px, ${this.at.y - this.hot.y}px)`;
+    this.canvas.style.transform = `translate3d(${this.at.x - this.hot.x}px, ${this.at.y - this.hot.y}px, 0)`;
   }
 
-  /** Eases the brush towards its pose: the hairs and the hand have a little weight. */
+  private scheduleRedraw() {
+    if (this.paintRaf || this.raf || !this.shown) return;
+    this.paintRaf = requestAnimationFrame(() => {
+      this.paintRaf = 0;
+      if (this.shown) this.redraw();
+    });
+  }
+
   private animate() {
     if (this.raf || !this.shown) return;
+    if (this.paintRaf) {
+      cancelAnimationFrame(this.paintRaf);
+      this.paintRaf = 0;
+    }
     this.lastT = performance.now();
     const frame = (t: number) => {
       this.raf = 0;
-      const dt = Math.min(0.05, (t - this.lastT) / 1000);
+      const dt = Math.min(0.05, Math.max(0, (t - this.lastT) / 1000));
       this.lastT = t;
       const n = this.now, g = this.target;
       const ease = (tau: number) => 1 - Math.exp(-dt / tau);
-      // Coming down onto the paper is quick; lifting off a touch slower.
       n.height += (g.height - n.height) * ease(g.height < n.height ? 0.045 : 0.09);
       n.press += (g.press - n.press) * ease(0.04);
-      // Lifted off, the hairs spring back.
       const k = ease(0.06);
       n.trailX += (g.trailX - n.trailX) * k;
       n.trailY += (g.trailY - n.trailY) * k;
       n.width += (g.width - n.width) * k;
-      // The hairs open slowly as they drink, and gather as soon as they leave the liquid.
       n.spread += (g.spread - n.spread) * ease(g.spread > n.spread ? 0.35 : 0.06);
-      // The brush sinks in bit by bit, and comes out a little quicker.
       n.under += (g.under - n.under) * ease(g.under > n.under ? 0.35 : 0.15);
       if (this.soaking) this.stepSoak(dt);
+      const soakStill = !this.soaking || Math.hypot(this.at.x - this.soaking.tip.x, this.at.y - this.soaking.tip.y) < 0.05;
       const still =
-        !this.soaking &&
+        soakStill &&
         Math.abs(g.height - n.height) < 0.004 &&
         Math.abs(g.press - n.press) < 0.004 &&
         Math.hypot(g.trailX - n.trailX, g.trailY - n.trailY) < 0.05 &&
@@ -338,16 +731,12 @@ export class BrushCursor {
   // MARK: Drawing
 
   private headFor(look: BrushCursorLook): Head {
-    // Ink runs down in small steps: the head is drawn again only when it would look different.
     const load = Math.round(Math.min(1, look.load) * 40) / 40;
     const kind = look.kind;
-    // To the sheet's scale: a round tuft pressed fully down spreads a little wider than it is.
-    // Kept within bounds, so a far zoom does not give a tiny or a huge brush.
     let scale = look.maxWidth > 0 ? (0.85 * look.maxWidth) / brushMetrics(kind, 1).diameter : PLAIN_SCALE;
     scale = Math.round(Math.min(3.2, Math.max(0.4, scale)) * 50) / 50;
     const full = (s: number) => {
       const m = brushMetrics(kind, s);
-      // A good length of the handle shows: past its first node and into the inscription.
       return { m, length: 1.5 + m.length + m.ferrule + 72 * s };
     };
     const natural = full(scale).length;
@@ -371,8 +760,6 @@ export class BrushCursor {
     c.clearRect(0, 0, cw, ch);
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     drawBrushHead(c, kind, w, h, { ink: look.ink, load, scale });
-    // The silhouette of the tuft depends only on kind, scale and dpr — never on ink colour or load —
-    // so the column profile is measured once per shape rather than via getImageData mid-stroke.
     let profile = this.profiles.get(shapeKey);
     if (!profile) {
       const px = c.getImageData(0, 0, cw, ch).data;
@@ -385,7 +772,6 @@ export class BrushCursor {
       if (this.profiles.size > 32) this.profiles.clear();
       this.profiles.set(shapeKey, profile);
     }
-    // The handle goes on out of sight up the hand: let it fade rather than stop.
     const handleFrom = 1.5 + m.length + m.ferrule;
     const fade = c.createLinearGradient(handleFrom + 36 * scale, 0, w, 0);
     fade.addColorStop(0, 'rgb(0 0 0 / 0)');
@@ -400,18 +786,19 @@ export class BrushCursor {
     return this.head;
   }
 
-  /** Sizes the canvases for a head: room for the hairs to bend and the farthest shadow. */
   private layOut(head: Head) {
     const dpr = this.dpr;
-    // The tip can lie up to 0.7 of the tuft from the root, every way.
     this.margin = { x: Math.ceil(head.tuft * 0.75) + 4, y: Math.ceil(head.tuft * 0.75 + head.h * 0.5) };
     const bw = head.w + this.margin.x, bh = head.h + this.margin.y * 2;
-    for (const c of [this.bent, this.shade]) {
-      c.width = Math.ceil(bw * dpr);
-      c.height = Math.ceil(bh * dpr);
+    const bwPx = Math.max(1, Math.ceil(bw * dpr)), bhPx = Math.max(1, Math.ceil(bh * dpr));
+    if (this.glRenderer) {
+      this.glRenderer.ensureBent(bwPx, bhPx);
+    } else if (this.bent && this.shade) {
+      this.bent.width = bwPx;
+      this.bent.height = bhPx;
+      this.shade.width = bwPx;
+      this.shade.height = bhPx;
     }
-    // Everything the canvas has to hold, in the frame with the tip at the origin: the head turned
-    // to lean, at its biggest, and its shadow when held highest.
     const tx = this.margin.x + head.tipX, ty = this.margin.y + head.cy;
     const pts: [number, number][] = [];
     for (const [x, y] of [
@@ -439,30 +826,37 @@ export class BrushCursor {
     this.drawn = '';
   }
 
-  /**
-   * How far above the paper a point of the brush is, `along` CSS px up it from the tip: the tip
-   * hovers a little, and the brush rises steeply towards the hand.
-   */
-  private shadowHeight(height: number, press: number, along: number) {
+  private shadowHeight = (height: number, press: number, along: number) => {
     return 0.4 + 8.5 * height + Math.max(0, along) * (0.14 + 0.09 * height - 0.03 * press);
-  }
+  };
 
   private redraw() {
     if (!this.look) return;
     const head = this.headFor(this.look);
     const n = this.now;
     const q = (v: number) => Math.round(v * 200) / 200;
-    const key = `${head.key}|${q(n.height)}|${q(n.press)}|${q(n.trailX / 10)}|${q(n.trailY / 10)}|${q(n.width / 10)}|${q(n.spread)}|${q(n.under)}`;
-    if (key === this.drawn) return;
+    const key = `${head.key}|${q(n.height)}|${q(n.press)}|${q(n.trailX / 10)}|${q(n.trailY / 10)}|${q(n.width / 10)}|${q(n.spread)}|${q(n.under)}|${this.water ? 1 : 0}|${Math.round(Math.min(999, this.room))}`;
+    if (key === this.drawn) {
+      if (this.shown) this.place();
+      return;
+    }
     this.drawn = key;
-    this.bend(head, n);
+
+    if (this.glRenderer) {
+      if (this.glRenderer.render(this.canvas, head, this.look, n, this.dpr, this.margin, this.hot, this.water, this.room, this.shadowHeight)) {
+        if (this.shown) this.place();
+        return;
+      }
+      this.fallbackTo2D(true);
+    }
+
+    const ctx = this.ctx;
+    if (!ctx || !this.bent || !this.shade) return;
+    this.bend2D(head, n);
 
     const dpr = this.dpr;
-    const ctx = this.ctx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    // The frame of the bent head, turned to lean, the tip on the hot spot. Held higher, it is
-    // nearer the eye and looks a shade bigger.
     const s = 1 + 0.04 * n.height;
     const tx = this.margin.x + head.tipX, ty = this.margin.y + head.cy;
     const base = () => {
@@ -472,15 +866,11 @@ export class BrushCursor {
       ctx.scale(s, s);
     };
     const bw = this.bent.width / dpr, bh = this.bent.height / dpr;
-
-    // The shadow: each point of the brush is thrown along the light by its height above the
-    // paper. Height grows along the brush, so in the brush's frame the throw is an affine map.
     const lx = LIGHT[0] * COS + LIGHT[1] * SIN, ly = -LIGHT[0] * SIN + LIGHT[1] * COS;
     const z0 = this.shadowHeight(n.height, n.press, 0) / s;
     const k = this.shadowHeight(n.height, n.press, 1) - this.shadowHeight(n.height, n.press, 0);
     base();
     ctx.transform(1 + lx * k, ly * k, 0, 1, lx * z0, ly * z0);
-    // Filter lengths are in canvas pixels, untouched by the transform.
     ctx.filter = `blur(${(0.9 + 3.2 * n.height) * dpr}px)`;
     ctx.globalAlpha = 0.34 - 0.1 * n.height;
     ctx.drawImage(this.shade, -tx, -ty, bw, bh);
@@ -492,13 +882,8 @@ export class BrushCursor {
     if (this.shown) this.place();
   }
 
-  /**
-   * Draws the head into `bent` with its hairs given to the pose, column by column from the
-   * ferrule to the tip. The tuft runs from the ferrule down to the root, shortened as the brush
-   * is pressed down, then the hairs on the paper turn and lie along the trail to the tip. The
-   * hairs splay with the pressure.
-   */
-  private bend(head: Head, n: State) {
+  private bend2D(head: Head, n: State) {
+    if (!this.bent || !this.shade) return;
     const dpr = this.dpr;
     const c = this.bent.getContext('2d')!;
     c.setTransform(1, 0, 0, 1, 0, 0);
@@ -506,9 +891,7 @@ export class BrushCursor {
     const src = head.canvas;
     const H = src.height;
     const tipX = head.tipX * dpr, cy = head.cy * dpr, tuft = head.tuft * dpr;
-    // The root, where the tip lies when nothing bends: the hot spot.
     const ox = this.margin.x * dpr + tipX, oy = this.margin.y * dpr + cy;
-    // The hairs on the paper run from the root back to the engine's tip.
     const tx = n.trailX * dpr, ty = n.trailY * dpr;
     const trail = Math.hypot(tx, ty);
     const lay = Math.min(0.75, trail / tuft);
@@ -516,26 +899,17 @@ export class BrushCursor {
     const shorten = n.press * (0.14 + 0.1 * head.softness);
     const ferrule = uc * tuft * (1 - shorten);
     const splay = n.press * (0.22 + 0.4 * head.softness);
-    // On the sheet the hairs are pressed out to the stroke's width, just as the engine lays its
-    // footprint: as wide as the stroke at the root, narrowing to the tip.
-    // A touch wider than the footprint, for the ink that runs out from under the hairs.
-    // Opened out in a bowl, a little wider again.
     const wide = n.width * dpr * 1.12 * (1 + 0.15 * n.spread);
     const fit = Math.min(1, wide / 1.5);
-    // The hairs on the paper: a curve leaving the root along the brush and bending to the tip.
-    // It reaches out along the brush only as far as the tip lies that way.
     const qx = -0.5 * Math.max(0, -tx) - 0.15 * trail;
 
-    // The ferrule and handle keep their shape.
     const root = Math.ceil(tipX + tuft);
     c.setTransform(1, 0, 0, 1, ox + ferrule + (root - tipX - tuft), oy);
     c.drawImage(src, root, 0, src.width - root, H, 0, -cy, src.width - root, H);
-    // u: 0 at the ferrule, 1 at the tip.
     for (let x = root - 1; x >= Math.floor(tipX); x--) {
       const u = Math.min(1, Math.max(0, 1 - (x + 0.5 - tipX) / tuft));
       let px: number, py: number, dx: number, dy: number, perU: number;
       if (u <= uc || lay < 1e-3) {
-        // From the ferrule straight down to the root.
         const t = uc > 0 ? u / uc : 1;
         px = ferrule * (1 - t);
         py = 0;
@@ -546,7 +920,6 @@ export class BrushCursor {
         const t = (u - uc) / lay;
         px = 2 * t * (1 - t) * qx + t * t * tx;
         py = t * t * ty;
-        // Towards the handle, along the curve.
         dx = -(2 * (1 - t) * qx + 2 * t * (tx - qx));
         dy = -(2 * t * ty);
         const l = Math.hypot(dx, dy);
@@ -554,19 +927,16 @@ export class BrushCursor {
         if (l < 1e-3) (dx = 1), (dy = 0);
         else (dx /= l), (dy /= l);
       }
-      // Device px along the curve for one column of the head.
       const len = Math.max(0.05, perU / tuft);
       let sy = 1 + splay * Math.pow(u, 1.3) * (1 - 0.35 * u * u);
       if (fit > 0) {
         const own = Math.max(0.5, head.profile[x] ?? 0);
         let want: number;
         if (u <= uc || lay < 1e-3) {
-          // Down to the root the tuft goes from its own width to the stroke's.
           const t = uc > 0 ? u / uc : 1;
           const k = t * t * (3 - 2 * t);
           want = own + (wide - own) * k;
         } else {
-          // Drawn to a point a little inside the footprint's rounded end, as hairs lie.
           want = wide * (0.06 + 0.94 * Math.pow(1 - (u - uc) / lay, 1.2));
         }
         sy += (Math.min(6, Math.max(0.2, want / own)) - sy) * fit;
@@ -576,7 +946,7 @@ export class BrushCursor {
       c.drawImage(src, x, 0, 1, H, -0.5 - over / 2, -cy, 1 + over, H);
     }
     c.setTransform(1, 0, 0, 1, 0, 0);
-    if (n.under > 0.01) this.submerge(c, head, n, ox);
+    if (n.under > 0.01) this.submerge2D(c, head, n, ox);
     const sc = this.shade.getContext('2d')!;
     sc.setTransform(1, 0, 0, 1, 0, 0);
     sc.globalCompositeOperation = 'copy';
@@ -587,25 +957,18 @@ export class BrushCursor {
     sc.globalCompositeOperation = 'source-over';
   }
 
-  /**
-   * The brush pushed into a bowl: the surface crosses it partway up the tuft, and below that
-   * the liquid hides it, all but entirely in ink, dimmed and tinted in clear water. Above the
-   * line the hairs are wet.
-   */
-  private submerge(c: CanvasRenderingContext2D, head: Head, n: State, ox: number) {
+  private submerge2D(c: CanvasRenderingContext2D, head: Head, n: State, ox: number) {
+    if (!this.bent) return;
     const dpr = this.dpr;
     const look = this.look!;
     const tuft = head.tuft * dpr;
     const H = this.bent.height;
-    // How far up the brush from the hot spot the surface lies: further the harder it is pushed.
-    // It cannot lie past the edge of the liquid, or the brush would seem to come out of the wall.
     const xe = ox + Math.min(tuft * (0.1 + 0.2 * n.press), Math.max(0, this.room - 3) * dpr) * n.under;
     const soft = Math.max(3 * dpr, tuft * 0.08);
     const keep = this.water ? 0.5 : 0.03;
     const sink = n.under;
     const ink = (a: number) => `rgb(${look.ink.map((v) => Math.round(v * 255 * 0.9)).join(' ')} / ${a})`;
 
-    // Wet above the line: ink (or water) drawn up into the hairs.
     let g = c.createLinearGradient(xe, 0, xe + tuft * 0.16, 0);
     g.addColorStop(0, this.water ? `rgb(20 24 26 / ${0.28 * sink})` : ink(0.6 * sink));
     g.addColorStop(1, 'rgb(0 0 0 / 0)');
@@ -613,18 +976,15 @@ export class BrushCursor {
     c.fillStyle = g;
     c.fillRect(xe - soft, 0, tuft * 0.16 + soft, H);
     if (this.water) {
-      // Seen through clear water, a little cooler and paler.
       c.fillStyle = `rgb(170 205 214 / ${0.22 * sink})`;
       c.fillRect(0, 0, xe, H);
     }
-    // Under the surface.
     g = c.createLinearGradient(xe - soft, 0, xe + soft * 0.4, 0);
     g.addColorStop(0, `rgb(0 0 0 / ${(1 - keep) * sink})`);
     g.addColorStop(1, 'rgb(0 0 0 / 0)');
     c.globalCompositeOperation = 'destination-out';
     c.fillStyle = g;
     c.fillRect(0, 0, xe + soft * 0.4, H);
-
     c.globalCompositeOperation = 'source-over';
   }
 }

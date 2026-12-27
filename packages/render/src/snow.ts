@@ -77,11 +77,12 @@ flat out float vDefocus;
 void main() {
   vec2 corner = aCorner * 2.0 - 1.0;
   float k = uRect.z / uGrid.z;
-  // Never thinner than the screen can show.
-  float r = max(aA.z * k, 0.9) + 1.0;
+  // Never thinner than the screen can show; pad sharp flakes so outward 3-lobe tips fit.
+  float r0 = max(aA.z * k, 0.9);
+  float r = max(r0 + 1.0, r0 * (aB.x < 0.9 ? 1.15 : 1.0));
   vec2 p = uRect.xy + aA.xy * k + corner * r;
   gl_Position = vec4(p.x / uView.x * 2.0 - 1.0, 1.0 - p.y / uView.y * 2.0, 0.0, 1.0);
-  vQ = corner * r / (r - 1.0);
+  vQ = corner * r / r0;
   vAlpha = aA.w * uView.z;
   vSoft = aB.x;
   vSeed = aB.y;
@@ -97,20 +98,25 @@ flat in float vSeed;
 flat in float vDefocus;
 out vec4 outColor;
 void main() {
-  float len = length(vQ);
-  if (len >= 1.0) discard;
+  float rawLen = length(vQ);
+  if (rawLen >= 1.15) discard;
+  float len = rawLen;
   // Not quite round, while it is sharp enough to tell.
-  if (vSoft < 0.9) len *= 1.0 + 0.12 * sin(atan(vQ.y, vQ.x) * 3.0 + vSeed * 6.283) * (1.0 - vSoft);
+  if (vSoft < 0.9 && rawLen > 1e-4) {
+    len *= 1.0 + 0.12 * sin(atan(vQ.y, vQ.x) * 3.0 + vSeed * 6.283) * (1.0 - vSoft);
+  }
+  if (len >= 1.0 && (vDefocus <= 0.0 || rawLen >= 1.0)) discard;
   float a = (1.0 - smoothstep(1.0 - vSoft, 1.0, len)) * vAlpha;
   // Shaded underneath, so that it shows against white paper too.
   vec3 col = mix(vec3(1.0), vec3(0.76, 0.83, 0.94), clamp(vQ.y * 0.55 + vQ.x * 0.25 + 0.2, 0.0, 1.0));
   if (vDefocus > 0.0) {
     // Out of focus, close to the lens: no edge and no shading left, only a soft haze of light
     // that thins out from the middle.
-    float haze = (exp(-4.0 * len * len) - 0.0183) / 0.9817;
+    float haze = rawLen < 1.0 ? (exp(-4.0 * rawLen * rawLen) - 0.0183) / 0.9817 : 0.0;
     a = mix(a, haze * vAlpha, vDefocus);
     col = mix(col, vec3(0.97, 0.98, 1.0), vDefocus);
   }
+  if (a <= 0.0) discard;
   outColor = vec4(col * a, a);
 }`;
 
@@ -169,9 +175,10 @@ interface Clump {
 }
 
 const rand = (lo: number, hi: number) => lo + Math.random() * (hi - lo);
+const EMPTY_U16 = new Uint16Array(0);
 
 /** The snow lying on one sheet at one size: the grid, what is written under it, and its mask. */
-class SnowGrid {
+export class SnowGrid {
   readonly cols: number;
   readonly rows: number;
   /** Sheet pixels to a cell. */
@@ -181,6 +188,13 @@ class SnowGrid {
   readonly depth: number;
   ink: Uint8Array;
   private snow: Float32Array;
+  private roomCache: Float32Array;
+  private colLedges: Uint16Array[];
+  private colOpen: Uint16Array;
+  private colRoomSum: Float64Array;
+  private lyingSum = 0;
+  private roomSum = 0;
+  private scratchLedges: number[] = [];
   mask: Uint8Array;
   hasSnow = false;
   /** Cells of the mask drawn again and not yet sent to the GPU. */
@@ -202,20 +216,97 @@ class SnowGrid {
     const n = this.cols * this.rows;
     this.ink = new Uint8Array(n);
     this.snow = new Float32Array(n);
+    this.roomCache = new Float32Array(n);
+    this.colLedges = new Array<Uint16Array>(this.cols).fill(EMPTY_U16);
+    this.colOpen = new Uint16Array(this.cols);
+    this.colRoomSum = new Float64Array(this.cols);
     this.mask = new Uint8Array(n);
+  }
+
+  private rebuildColumns(cx0: number, cx1: number) {
+    const { cols, rows, snow, roomCache, colLedges, colOpen, colRoomSum, scratchLedges } = this;
+    const lo = Math.max(0, cx0), hi = Math.min(cols, cx1);
+    for (let x = lo; x < hi; x++) {
+      this.roomSum -= colRoomSum[x];
+      scratchLedges.length = 0;
+      let open = 0;
+      let cRoom = 0;
+      for (let y = 0; y < rows; y++) {
+        const idx = y * cols + x;
+        if (this.isLedge(x, y)) {
+          scratchLedges.push(y);
+          const r = this.computeRoom(x, y);
+          roomCache[idx] = r;
+          if (r > 0) {
+            cRoom += r;
+            if (snow[idx] < r * 0.97) open++;
+          }
+        } else {
+          roomCache[idx] = 0;
+        }
+      }
+      colLedges[x] = scratchLedges.length > 0 ? Uint16Array.from(scratchLedges) : EMPTY_U16;
+      colOpen[x] = open;
+      colRoomSum[x] = cRoom;
+      this.roomSum += cRoom;
+    }
+    if (this.roomSum < 0) this.roomSum = 0;
+  }
+
+  private setSnow(x: number, y: number, next: number) {
+    const idx = y * this.cols + x;
+    const prev = this.snow[idx];
+    if (prev === next) return;
+    const most = this.roomCache[idx];
+    if (most > 0) {
+      const wasOpen = prev < most * 0.97;
+      const nowOpen = next < most * 0.97;
+      if (wasOpen !== nowOpen) this.colOpen[x] += nowOpen ? 1 : -1;
+    }
+    this.snow[idx] = next;
+    this.lyingSum += next - prev;
+  }
+
+  /** Finds the first ledge with room in column `x` at or below `startY` (wrapping around), or -1. */
+  findOpenLedgeInColumn(x: number, startY: number): number {
+    if (x < 0 || x >= this.cols || this.colOpen[x] === 0) return -1;
+    const ledges = this.colLedges[x];
+    const n = ledges.length;
+    if (n === 0) return -1;
+    const { cols, snow, roomCache } = this;
+    // Binary search for first ledge >= startY.
+    let lo = 0, hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ledges[mid] < startY) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let k = 0; k < n; k++) {
+      const y = ledges[(lo + k) % n];
+      const idx = y * cols + x;
+      const most = roomCache[idx];
+      if (most > 0 && snow[idx] < most * 0.97) return y;
+    }
+    this.colOpen[x] = 0;
+    return -1;
   }
 
   /** Takes the whole sheet's ink (RGBA, a cell to a pixel) and heaps the drifts `settled` full on it. */
   fillIn(cover: Uint8Array, settled: number) {
     const { cols, rows, ink } = this;
     for (let i = 0, n = cols * rows; i < n; i++) ink[i] = cover[i * 4];
+    this.snow.fill(0);
+    this.lyingSum = 0;
+    this.hasSnow = false;
+    this.rebuildColumns(0, cols);
     if (settled > 0) {
-      for (let y = 0; y < rows; y++) {
-        for (let x = 0; x < cols; x++) {
-          if (!this.isLedge(x, y)) continue;
-          const h = this.room(x, y) * settled;
+      for (let x = 0; x < cols; x++) {
+        const ledges = this.colLedges[x];
+        for (let k = 0; k < ledges.length; k++) {
+          const y = ledges[k];
+          const h = this.roomCache[y * cols + x] * settled;
           if (h > 0) {
-            this.snow[y * cols + x] = h;
+            this.setSnow(x, y, h);
             this.hasSnow = true;
           }
         }
@@ -227,17 +318,8 @@ class SnowGrid {
 
   /** How full the drifts are, taken all together, 0…1. */
   fill(): number {
-    if (!this.hasSnow) return 0;
-    const { cols, rows } = this;
-    let lying = 0, most = 0;
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        if (!this.isLedge(x, y)) continue;
-        lying += this.snow[y * cols + x];
-        most += this.room(x, y);
-      }
-    }
-    return most > 0 ? Math.min(1, lying / most) : 0;
+    if (!this.hasSnow || !(this.roomSum > 0) || !(this.lyingSum > 0)) return 0;
+    return Math.min(1, this.lyingSum / this.roomSum);
   }
 
   isLedge(x: number, y: number) {
@@ -301,7 +383,7 @@ class SnowGrid {
 
   /** How deep the snow can lie on the ledge at (x, y), in cells: the full depth on a level top,
    *  less the steeper the edge runs and towards the end of a stroke. */
-  private room(x: number, y: number) {
+  private computeRoom(x: number, y: number) {
     const steep = (dx: number) => {
       const other = this.ledge(y, x + dx, 7);
       return other < 0 ? 3 : Math.abs(other - y) / 2;
@@ -312,6 +394,10 @@ class SnowGrid {
     // A thin stroke carries a thin drift: about two thirds of its own width, so that heavy snow
     // does not bury fine writing.
     return Math.min(this.depth * flat * (0.66 + 0.5 * this.swell(x, y)), Math.max(1.3, 0.68 * this.girth(x, y)));
+  }
+
+  private room(x: number, y: number) {
+    return this.roomCache[y * this.cols + x];
   }
 
   /** Lays `amount` cells of snow on the ledge at (x, y) and, thinning out, on the ledges beside
@@ -331,27 +417,33 @@ class SnowGrid {
         const t = step / (spread + 1);
         const j = yy * cols + xx;
         const full = this.room(xx, yy);
-        if (snow[j] < full) snow[j] = Math.min(full, snow[j] + amount * (0.5 + 0.5 * Math.cos(t * Math.PI)));
+        if (snow[j] < full) this.setSnow(xx, yy, Math.min(full, snow[j] + amount * (0.5 + 0.5 * Math.cos(t * Math.PI))));
         lowest = Math.max(lowest, yy);
         highest = Math.min(highest, yy);
       }
     }
-    this.hasSnow = true;
+    this.hasSnow = this.lyingSum > 1e-6;
     this.repaint(x - spread - 2, highest - Math.floor(this.depth) - 3, x + spread + 3, lowest + 5);
     return true;
   }
 
   /** Draws the snow inside the box (cells) into the mask again. */
   private repaint(bx0: number, by0: number, bx1: number, by1: number) {
-    const { cols, rows, snow, mask, depth } = this;
+    const { cols, rows, snow, mask, depth, colLedges } = this;
     const x0 = Math.max(0, bx0), y0 = Math.max(0, by0), x1 = Math.min(cols, bx1), y1 = Math.min(rows, by1);
     if (x1 <= x0 || y1 <= y0) return;
     const lap = 0.3 * depth;
     // Ledges outside the box whose snow reaches into it.
     const from = Math.max(0, y0 - Math.floor(lap) - 3), to = Math.min(rows, y1 + Math.floor(depth * 1.2) + 4);
+    for (let y = y0; y < y1; y++) {
+      mask.fill(0, y * cols + x0, y * cols + x1);
+    }
     for (let x = x0; x < x1; x++) {
-      for (let y = y0; y < y1; y++) mask[y * cols + x] = 0;
-      for (let y = from; y < to; y++) {
+      const ledges = colLedges[x];
+      for (let li = 0; li < ledges.length; li++) {
+        const y = ledges[li];
+        if (y < from) continue;
+        if (y >= to) break;
         const h = snow[y * cols + x];
         if (!(h > 0)) continue;
         // From the top of the drift down to a little way over the ink. Both run with their
@@ -415,7 +507,11 @@ class SnowGrid {
       y0 = Math.min(y0, box.y0 + r);
       bottom = box.y0 + r + 1;
     }
-    if (bottom <= y0 || !this.hasSnow) return;
+    if (bottom <= y0) return;
+    const far = Math.max(9, Math.floor(this.depth / 0.68) + 2);
+    const rx0 = Math.max(0, x0 - far), rx1 = Math.min(cols, x1 + far);
+    this.rebuildColumns(rx0, rx1);
+    if (!this.hasSnow) return;
     // A cell is a ledge by the cell above it, so the row under the change may have changed too.
     const y1 = Math.min(rows, bottom + 1);
     let lost = false;
@@ -424,7 +520,7 @@ class SnowGrid {
         const i = y * cols + x;
         const height = snow[i];
         if (!(height > 0) || this.isLedge(x, y)) continue;
-        snow[i] = 0;
+        this.setSnow(x, y, 0);
         lost = true;
         // Wet ink creeps: an edge that moved by a cell or two keeps its snow.
         let kept = false;
@@ -432,7 +528,7 @@ class SnowGrid {
           if (y + dy < 0 || y + dy >= rows) continue;
           const j = (y + dy) * cols + x;
           if (this.isLedge(x, y + dy) && snow[j] === 0) {
-            snow[j] = height;
+            this.setSnow(x, y + dy, height);
             kept = true;
             break;
           }
@@ -441,6 +537,10 @@ class SnowGrid {
       }
     }
     this.dropShed();
+    if (this.lyingSum <= 1e-6) {
+      this.lyingSum = 0;
+      this.hasSnow = false;
+    }
     if (lost) this.repaint(x0 - 2, y0 - Math.floor(this.depth * 1.2) - 3, x1 + 2, y1 + Math.floor(0.3 * this.depth) + 3);
   }
 
@@ -797,22 +897,20 @@ export class SnowLayer {
       drifts.sort((a, b) => a.z - b.z);
     }
     const wind = 0.02 * Math.sin(now * 0.23);
-    let i = 0;
-    while (i < drifts.length) {
-      const f = drifts[i];
+    let keep = 0;
+    for (let i = 0; i < drifts.length; i++) {
+      let f = drifts[i];
       f.phase += f.swing * step;
       f.u += (wind / (1 - 0.9 * f.z) + f.reach * Math.sin(f.phase)) * step;
       f.v += f.fall * step;
       if (f.v - f.radius > h || f.u < -0.3 || f.u > w + 0.3) {
-        if (!this.on) {
-          drifts.splice(i, 1);
-          continue;
-        }
+        if (!this.on) continue;
         // Back in at the top, as near as it was: the order they are drawn in holds.
-        drifts[i] = this.newDrift(f.z, w, h, false);
+        f = this.newDrift(f.z, w, h, false);
       }
-      i += 1;
+      drifts[keep++] = f;
     }
+    drifts.length = keep;
   }
 
   /**
@@ -889,11 +987,9 @@ export class SnowLayer {
         while (this.dust >= 1) {
           this.dust -= 1;
           const x = Math.floor(Math.random() * g.cols);
-          let y = Math.floor(Math.random() * g.rows);
-          for (let n = 0; n < g.rows; n++) {
-            if (g.isLedge(x, y) && g.settle(x, y, g.depth * 0.075, 3)) break;
-            y = y + 1 === g.rows ? 0 : y + 1;
-          }
+          const y0 = Math.floor(Math.random() * g.rows);
+          const ly = g.findOpenLedgeInColumn(x, y0);
+          if (ly >= 0) g.settle(x, ly, g.depth * 0.075, 3);
         }
       }
     }
@@ -940,7 +1036,8 @@ export class SnowLayer {
           flakes[i] = fresh;
           i += 1;
         } else {
-          flakes.splice(i, 1);
+          flakes[i] = flakes[flakes.length - 1];
+          flakes.pop();
         }
       } else {
         i += 1;
@@ -950,16 +1047,21 @@ export class SnowLayer {
     if (this.clumps.length) {
       const gravity = 2.6 * short;
       const floor = Math.max(hi[1], this.sheetH);
-      this.clumps = this.clumps.filter((c) => {
+      const clumps = this.clumps;
+      let keep = 0;
+      for (let ci = 0; ci < clumps.length; ci++) {
+        const c = clumps[ci];
         if (c.wait > 0) {
           c.wait -= step;
-          return true;
+          clumps[keep++] = c;
+          continue;
         }
         c.vy += gravity * step;
         c.x += c.vx * step;
         c.y += c.vy * step;
-        return c.y - c.radius <= floor;
-      });
+        if (c.y - c.radius <= floor) clumps[keep++] = c;
+      }
+      clumps.length = keep;
     }
     this.flush();
   }

@@ -314,6 +314,7 @@ final class InkstoneView: MTKView, MTKViewDelegate {
     private var flowUntil: CFTimeInterval = 0
     private var dyeUntil: CFTimeInterval = 0
     private var poolDye: Float = 0
+    private var prsDirty = false
     private var rippleUntil: CFTimeInterval = 0
     private var filmUntil: CFTimeInterval = 0
     private var wallStained = false
@@ -415,6 +416,7 @@ final class InkstoneView: MTKView, MTKViewDelegate {
         flowUntil = 0
         dyeUntil = 0
         poolDye = 0
+        prsDirty = false
         rippleUntil = 0
         simAccum = 0
         surfInterpolates = false
@@ -622,8 +624,9 @@ final class InkstoneView: MTKView, MTKViewDelegate {
         let sway = swayUV()
         let swinging = simd_length_squared(slosh) + simd_length_squared(sloshSpeed) * 0.005 > 0.0004
         if swinging || sway != .zero { rippleUntil = max(rippleUntil, now + 5) }
+        if poolDye >= 0.003, now >= dyeUntil - 0.1 { dyeUntil = now + 1.0 }
         let liftActive = tuftVisible && !touching && !hovering
-        let simActive = now < flowUntil || (poolDye > 0 && now < dyeUntil) || now < rippleUntil || now < filmUntil || swinging || sway != .zero
+        let simActive = now < flowUntil || (poolDye > 0 && now < dyeUntil) || now < rippleUntil || now < filmUntil || swinging || sway != .zero || prsDirty
         if !needsRedraw && !needsSurfRebuild && !touching && !simActive && !liftActive {
             lastFrame = now
             simAccum = 0
@@ -675,6 +678,20 @@ final class InkstoneView: MTKView, MTKViewDelegate {
         }
 
         let runFlow = now < flowUntil
+        if runFlow {
+            prsDirty = true
+        } else if prsDirty {
+            prsDirty = false
+            for tex in prs {
+                let rp = MTLRenderPassDescriptor()
+                rp.colorAttachments[0].texture = tex
+                rp.colorAttachments[0].loadAction = .clear
+                rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                rp.colorAttachments[0].storeAction = .store
+                cb.makeRenderCommandEncoder(descriptor: rp)?.endEncoding()
+            }
+            needsSurfRebuild = true
+        }
         var runDye = poolDye > 0 && (now < dyeUntil || runFlow)
         let runRipple = now < rippleUntil
         let runFilm = now < filmUntil
@@ -922,9 +939,10 @@ final class InkstoneView: MTKView, MTKViewDelegate {
         }
 
         updateFrameRate()
+        if poolDye >= 0.003, now >= dyeUntil - 0.1 { dyeUntil = now + 1.0 }
         let keepAwake = touching || (tuftVisible && !hovering)
             || now < flowUntil || (poolDye > 0 && now < dyeUntil) || now < rippleUntil || now < filmUntil
-            || swinging || sway != .zero
+            || swinging || sway != .zero || prsDirty
         if !keepAwake { isPaused = true }
     }
 }

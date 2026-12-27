@@ -179,9 +179,75 @@ describe('InkPlayer', () => {
     }
   });
 
-  it('rejects malformed recording JSON', () => {
+  it('rejects malformed recording JSON and sanitises non-finite float samples', () => {
     expect(decodeRecording('{"version":null,"ops":[]}')).toBeNull();
     expect(decodeRecording('{"version":1,"width":0,"height":100,"ops":[]}')).toBeNull();
     expect(decodeRecording('{"version":1,"width":100,"height":100,"ops":[{"kind":"stroke","at":0,"stroke":{"samples":123}}]}')).toBeNull();
+    // 7 floats with NaN (0x7fc00000) in x should decode without NaN poisoning.
+    const nanBuf = new Float32Array([0, Number.NaN, 10, 0.5, 1.1, 0, 0]);
+    const nanRec = decodeRecording(
+      encodeRecording({
+        version: 1,
+        width: 100,
+        height: 100,
+        fromBlank: true,
+        ops: [{ kind: 'stroke', at: 0, stroke: { brush: { id: 'jianhao' }, scale: 1, sensitivity: 0.5, stabilizer: 0.2, load: 0.8, pigment: [1, 1, 1], paperID: 'sheng', evaporation: 0.3, seed: 0.1, isPencil: true, samples: nanBuf } }],
+      }),
+    )!;
+    expect(Number.isFinite(nanRec.ops[0].stroke!.samples[1])).toBe(true);
+  });
+
+  it('rejects v2 seal recordings in decodeRecording so Web preserves saved ink, while InkPlayer supports in-memory seals', () => {
+    const rec = new InkRecorder();
+    const brush = new BrushState();
+    brush.load = 0.8;
+    rec.reset(200, 100, null, true);
+    write(rec, brush, 30);
+    const v2 = {
+      ...rec.recording,
+      version: 2,
+      ops: [
+        ...rec.recording.ops,
+        {
+          kind: 'seal' as const,
+          at: 12,
+          seal: {
+            x: 40,
+            y: 20,
+            width: 24,
+            height: 24,
+            rotation: 0.1,
+            duration: 0.4,
+            pigment: [0.33, 1.9, 2.3],
+            print: new Uint8Array([137, 80, 78, 71]),
+          },
+        },
+      ],
+    };
+    // Until Web implements PNG seal rasterisation, decodeRecording returns null for v2 so saved ink is never overwritten without seals.
+    expect(decodeRecording(encodeRecording(v2))).toBeNull();
+
+    const events: string[] = [];
+    const engine = new StrokeEngine(new BrushState());
+    const sheet: PlaybackSheet = {
+      evaporation: 0,
+      beginStroke() {
+        events.push('beginStroke');
+      },
+      applyStamps(contact) {
+        if (contact.count > 0) events.push('stamps');
+      },
+      erase: () => null,
+      eraseBox: () => null,
+      printSeal(seal) {
+        events.push(`seal:${seal.x},${seal.y},${seal.width},${seal.height}`);
+        return null;
+      },
+      clear() {},
+    };
+    const player = new InkPlayer(v2, 2, 3);
+    expect(player.idleGap()).toBeCloseTo(0.4, 5);
+    player.advance(10, engine, sheet);
+    expect(events).toEqual(['beginStroke', 'stamps', 'beginStroke', 'seal:80,60,48,72']);
   });
 });

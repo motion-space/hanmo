@@ -73,7 +73,7 @@ void main() {
 
 // MARK: Brush footprint
 
-/** Instanced quad around one footprint; the footprint is handed to the fragment stage flat. */
+/** Oriented bounding quad around one footprint; cuts diagonal quad area by 2x-3x vs AABB. */
 export const STAMP_VS = /* glsl */ `#version 300 es
 precision highp float;
 layout(location = 0) in vec4 aTipRoot; // tip.xy, root.xy (sim px)
@@ -89,9 +89,16 @@ flat out vec4 sPigment;
 flat out vec4 sMisc;
 flat out vec4 sExtra;
 void main() {
-  vec2 lo = min(aTipRoot.xy - aRadii.x, aTipRoot.zw - aRadii.y) - 3.0 - aExtra.x;
-  vec2 hi = max(aTipRoot.xy + aRadii.x, aTipRoot.zw + aRadii.y) + 3.0 + aExtra.x;
-  vec2 px = mix(lo, hi, aCorner);
+  vec2 a = aTipRoot.xy, b = aTipRoot.zw;
+  float ra = aRadii.x, rb = aRadii.y;
+  float pad = 3.5 + aExtra.x;
+  vec2 ba = b - a;
+  float h = length(ba);
+  vec2 dir = h > 1e-3 ? ba / h : vec2(1.0, 0.0);
+  vec2 nrm = vec2(-dir.y, dir.x);
+  float along = mix(-ra - pad, h + rb + pad, aCorner.x);
+  float perp = (aCorner.y * 2.0 - 1.0) * (max(ra, rb) + pad);
+  vec2 px = a + dir * along + nrm * perp;
   sTipRoot = aTipRoot; sRadii = aRadii; sPigment = aPigment; sMisc = aMisc; sExtra = aExtra;
   gl_Position = vec4(px / uSimSize * 2.0 - 1.0, 0.0, 1.0);
 }`;
@@ -127,11 +134,24 @@ vec4 paperAt(sampler2D paper, vec2 p) {
 float contactDepth, contactCarry;
 
 // How much of the footprint actually touches the paper at this pixel. p is in sim px.
-float stampContact(vec2 p, vec4 pt, float edge) {
-  float d = teardrop(p, sTipRoot.xy, sTipRoot.zw, sRadii.x, sRadii.y);
+float stampContactAtD(float d, vec2 p, vec4 pt, float edge) {
   float grain = pt.g;
   float feather = sExtra.x;
   float cov = 1.0 - smoothstep(-edge - feather * 0.35, edge + feather, d + sMisc.x * ((grain - 0.5) * 4.0 + (pt.r - 0.4) * 3.0));
+  contactDepth = -d;
+  if (cov <= 0.0) {
+    contactCarry = 0.0;
+    return 0.0;
+  }
+
+  float dry = sRadii.z;
+  float t = 0.24 + 0.4 * dry - 0.55 * (1.0 - smoothstep(0.0, 0.12, dry));
+  float soft = 0.035 + 0.03 * saturate(dry);
+  // Wet non-gold brush: every hair carries ink; skip bristle vnoise completely (matches Paper.metal).
+  if (sExtra.y <= 0.0 && t + soft < -1e-4) {
+    contactCarry = 1.0;
+    return cov;
+  }
 
   // Bristles: each hair carries its own amount of ink; tracks stay coherent along the stroke.
   vec2 axis = sMisc.zw;
@@ -141,12 +161,8 @@ float stampContact(vec2 p, vec4 pt, float edge) {
   float bn = vnoise(vec2(lat * hairs + sMisc.y * 31.0, along * 0.006));
   float bfine = vnoise(vec2(lat * hairs * 3.3 + sMisc.y * 11.0, along * 0.02));
   float carry = 0.6 * bn + 0.4 * bfine;
-  contactDepth = -d;
   contactCarry = carry;
 
-  float dry = sRadii.z;
-  float t = 0.24 + 0.4 * dry - 0.55 * (1.0 - smoothstep(0.0, 0.12, dry));
-  float soft = 0.035 + 0.03 * saturate(dry);
   float hairShare = 0.62 + 0.2 * saturate(dry);
   float mask = smoothstep(t - soft, t + soft, hairShare * carry + (1.0 - hairShare) * grain);
   return cov * mask;
@@ -159,7 +175,11 @@ uniform sampler2D uPaper;
 out vec4 outColor;
 void main() {
   vec2 p = gl_FragCoord.xy;
-  outColor = sPigment * stampContact(p, paperAt(uPaper, p), 0.8);
+  float d = teardrop(p, sTipRoot.xy, sTipRoot.zw, sRadii.x, sRadii.y);
+  if (d > 0.8 + sExtra.x + sMisc.x * 3.6) discard;
+  float c = stampContactAtD(d, p, paperAt(uPaper, p), 0.8);
+  if (c <= 0.0) discard;
+  outColor = sPigment * c;
 }`;
 
 /** The same footprint at display resolution: the pigment that fixes where the hairs touch. */
@@ -169,9 +189,13 @@ uniform vec4 uA; // fine px per sim px, share of the pigment that fixes where it
 out vec4 outColor;
 void main() {
   vec2 p = gl_FragCoord.xy / uA.x;
+  float edge = 0.8 / uA.x;
+  float d = teardrop(p, sTipRoot.xy, sTipRoot.zw, sRadii.x, sRadii.y);
+  if (d > edge + sExtra.x + sMisc.x * 3.6) discard;
   vec4 pt = texture(uPaper, p / uA.zw);
   pt.g = mix(pt.g, vnoise(p * 2.9 + 41.0), 0.3);
-  float c = stampContact(p, pt, 0.8 / uA.x);
+  float c = stampContactAtD(d, p, pt, edge);
+  if (c <= 0.0) discard;
   float film = 0.0;
   if (sExtra.y > 0.0) {
     // Paste stands proud of the paper: rounded off towards its edges, combed by the hairs.
@@ -190,7 +214,10 @@ layout(location = 0) out vec4 outWet;
 layout(location = 1) out vec4 outDry;
 void main() {
   vec2 p = gl_FragCoord.xy;
-  float a = stampContact(p, paperAt(uPaper, p), 0.8);
+  float d = teardrop(p, sTipRoot.xy, sTipRoot.zw, sRadii.x, sRadii.y);
+  if (d > 0.8 + sExtra.x + sMisc.x * 3.6) discard;
+  float a = stampContactAtD(d, p, paperAt(uPaper, p), 0.8);
+  if (a <= 0.0) discard;
   outWet = vec4(sPigment.rgb * 0.2, sPigment.a) * a;
   outDry = vec4(sPigment.rgb * 0.8, 0.0) * a;
 }`;
@@ -285,14 +312,25 @@ void main() {
 
 // MARK: Capillary flow, evaporation, fixing
 
+/** Instanced 32×32 sub-tile quad for active wet islands. */
+export const TILE_STEP_VS = /* glsl */ `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aOrigin; // sub-tile top-left in sim px
+layout(location = 1) in vec2 aCorner; // 0/1 corners of the quad
+uniform vec2 uSimSize;
+uniform float uTileSize;
+void main() {
+  vec2 px = min(aOrigin + aCorner * uTileSize, uSimSize);
+  gl_Position = vec4(px / uSimSize * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
 export const STEP_FS = /* glsl */ `#version 300 es
 precision highp float;
-precision highp int;
 uniform sampler2D uWet;
 uniform sampler2D uDry;
 uniform sampler2D uPaper;
 uniform vec4 uA; // diffusion, pigment mobility, fibre capacity, evaporation per step
-uniform vec4 uB; // fixing per step, settle everything (0/1), max water, unused
+uniform vec4 uB; // fixing per step, settle everything (0/1), max water, 0
 layout(location = 0) out vec4 outWet;
 layout(location = 1) out vec4 outDry;
 float saturate(float x) { return clamp(x, 0.0, 1.0); }
@@ -300,7 +338,6 @@ void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   ivec2 hi = textureSize(uWet, 0) - 1;
   vec4 c = texelFetch(uWet, p, 0);
-  vec4 dr = texelFetch(uDry, p, 0);
   ivec2 offs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
                            ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
   if (c == vec4(0.0)) {
@@ -312,11 +349,12 @@ void main() {
       }
     }
     if (dryAround) {
-      outDry = dr;
+      outDry = texelFetch(uDry, p, 0);
       outWet = vec4(0.0);
       return;
     }
   }
+  vec4 dr = texelFetch(uDry, p, 0);
   float permC = texelFetch(uPaper, p, 0).r * 1.5;
   float K = uA.x, mob = uA.y, cap = uA.z;
   float wc = c.a;
@@ -531,7 +569,8 @@ void main() {
   float wetness = bare ? 0.0 : saturate(wet.a * 1.6);
   col *= 1.0 - 0.07 * wetness;
   // Crisp detail, averaged over the pixel's footprint when shown smaller than stored.
-  vec2 ratio = vec2(textureSize(uFine, 0)) / uRect.zw;
+  vec2 fineSz = vec2(textureSize(uFine, 0));
+  vec2 ratio = fineSz / uRect.zw;
   int taps = clamp(int(ceil(max(ratio.x, ratio.y) - 0.25)), 1, 4);
   vec3 fine = vec3(0.0);
   // How much of what was there before the stroke in progress shows through its gold, and how
@@ -540,25 +579,40 @@ void main() {
   bool hasFine = all(greaterThanEqual(uv, uFineBounds.xy)) && all(lessThanEqual(uv, uFineBounds.zw));
   bool hasStroke = all(greaterThanEqual(uv, uStrokeBounds.xy)) && all(lessThanEqual(uv, uStrokeBounds.zw));
   if (hasFine || hasStroke) {
-    under = 0.0;
-    for (int j = 0; j < 4; j++) {
-      if (j >= taps) break;
-      for (int i = 0; i < 4; i++) {
-        if (i >= taps) break;
-        vec2 o = (vec2(i, j) + 0.5) / float(taps) - 0.5;
-        vec2 q = uv + o / uRect.zw;
-        vec4 f = hasFine ? texture(uFine, q) : vec4(0.0);
-        vec4 s = hasStroke ? texture(uStroke, q) : vec4(0.0);
-        float clear = exp(-s.a);
-        fine += f.rgb * clear + s.rgb;
-        under += clear;
-        gold += 1.0 - exp(-max(0.0, -f.a) - s.a);
+    if (uGold.x < 0.5) {
+      // Fast path when there is no gold on the sheet: zero exp() calls, exact box-filter taps.
+      for (int j = 0; j < 4; j++) {
+        if (j >= taps) break;
+        for (int i = 0; i < 4; i++) {
+          if (i >= taps) break;
+          vec2 o = (vec2(i, j) + 0.5) / float(taps) - 0.5;
+          vec2 q = uv + o / uRect.zw;
+          if (hasFine) fine += texture(uFine, q).rgb;
+          if (hasStroke) fine += texture(uStroke, q).rgb;
+        }
       }
+      fine *= 1.0 / float(taps * taps);
+    } else {
+      under = 0.0;
+      for (int j = 0; j < 4; j++) {
+        if (j >= taps) break;
+        for (int i = 0; i < 4; i++) {
+          if (i >= taps) break;
+          vec2 o = (vec2(i, j) + 0.5) / float(taps) - 0.5;
+          vec2 q = uv + o / uRect.zw;
+          vec4 f = hasFine ? texture(uFine, q) : vec4(0.0);
+          vec4 s = hasStroke ? texture(uStroke, q) : vec4(0.0);
+          float clear = exp(-s.a);
+          fine += f.rgb * clear + s.rgb;
+          under += clear;
+          gold += 1.0 - exp(-max(0.0, -f.a) - s.a);
+        }
+      }
+      float share = 1.0 / float(taps * taps);
+      fine *= share;
+      under *= share;
+      gold *= share;
     }
-    float share = 1.0 / float(taps * taps);
-    fine *= share;
-    under *= share;
-    gold *= share;
   }
   vec3 density = (dry + wet.rgb * 1.12) * under + fine;
   // Ink piles up to an opaque film rather than darkening without limit.
@@ -569,18 +623,30 @@ void main() {
   if (uGold.x > 0.5) {
     if (gold > 0.002) metal = goldColor(uv, saturate(wet.a * 5.0)) * through;
     if (!bare && gold < 0.98) {
-      // The film is thick enough to throw a shadow on the paper beside it.
+      // The film is thick enough to throw a shadow on the paper beside it; skip over blank paper.
       vec2 off = GOLD_LIGHT * max(0.022, 1.0 / (uRect.z / uGold.y)) / uGold.yz;
-      float beside = 0.5 * (2.0 - exp(-goldFilm(uv + off)) - exp(-goldFilm(uv + off * 0.45)));
-      col *= 1.0 - 0.42 * max(0.0, beside - gold);
+      vec2 uvOff = uv + off;
+      bool nearGold =
+        (all(greaterThanEqual(uvOff, uFineBounds.xy)) && all(lessThanEqual(uvOff, uFineBounds.zw))) ||
+        (all(greaterThanEqual(uvOff, uStrokeBounds.xy)) && all(lessThanEqual(uvOff, uStrokeBounds.zw)));
+      if (nearGold) {
+        float beside = 0.5 * (2.0 - exp(-goldFilm(uvOff)) - exp(-goldFilm(uv + off * 0.45)));
+        col *= 1.0 - 0.42 * max(0.0, beside - gold);
+      }
     }
   }
   col *= through;
 
   if (bare) {
-    // The least see-through cover that gives this colour over white, premultiplied.
     float a = 1.0 - min(col.r, min(col.g, col.b));
-    outColor = mix(vec4(max(col - (1.0 - a), 0.0), a), vec4(min(metal, 1.0), 1.0), gold);
+    float allA = mix(a, 1.0, gold);
+    vec3 premul = mix(max(col - (1.0 - a), 0.0), min(metal, 1.0), gold);
+    if (uMisc.y > 2.5) {
+      // Straight alpha in float32 (avoids 8-bit premultiplied quantization banding in pale washes).
+      outColor = vec4(allA > 1e-4 ? clamp(premul / allA, 0.0, 1.0) : vec3(0.0), allA);
+    } else {
+      outColor = vec4(premul, allA);
+    }
     return;
   }
   col = mix(col, metal, gold);

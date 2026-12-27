@@ -69,6 +69,7 @@ export class App {
 
   constructor(private canvas: HTMLCanvasElement) {
     this.gfx = new Compositor(canvas);
+    this.gfx.onFontLoad = () => this.invalidate();
     this.ui = new UI(this.gfx);
     this.ui.onInvalidate = this.invalidate;
     this.gallery = new GalleryScreen({ invalidate: this.invalidate, open: (w, from) => this.open(w, from), replay: (w, r) => this.replay(w, r) });
@@ -156,7 +157,7 @@ export class App {
   private shownComplete() {
     if (this.flight || this.playback) return false;
     if (this.desk) return this.desk.loaded;
-    return store.works.every((w) => this.gallery.thumbReady(w));
+    return store.works.every((w) => this.gallery.thumbReady(this.ui, w));
   }
 
   private render(t: number) {
@@ -190,7 +191,7 @@ export class App {
     const ready =
       f.kind === 'open'
         ? (this.desk ? this.desk.loaded || !!this.desk.error : true) || t - f.start > FLY + 4
-        : this.gallery.thumbReady(f.work) || t - f.start > FLY + 1.5;
+        : this.gallery.thumbReady(this.ui, f.work) || t - f.start > FLY + 1.5;
     if (!ready) return;
     f.landed = t;
     if (f.kind === 'open' && this.desk) this.desk.showSheet = true;

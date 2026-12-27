@@ -353,11 +353,13 @@ final class StrokeEngine {
             }
         }
         isActive = false
+        brush.notifyTerminalChange()
     }
 
     func cancel() {
         isActive = false
         _ = takeStamps()
+        brush.notifyTerminalChange()
     }
 
     // MARK: Deposition

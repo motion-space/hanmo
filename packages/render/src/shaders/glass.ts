@@ -35,13 +35,14 @@ vec2 roundedGradQ(vec2 rel, vec2 q) {
 const SOURCE = /* glsl */ `
 uniform sampler2D uSharp;
 uniform vec4 uSrc;      // region origin x, gl y (device px); 1 / texture width, 1 / texture height
-uniform vec4 uSrcMax;   // highest uv inside the region: sharp copy (xy), quarter copies (zw)
+uniform vec4 uSrcMin;   // lowest uv inside the covered region: sharp copy (xy), quarter copies (zw)
+uniform vec4 uSrcMax;   // highest uv inside the covered region: sharp copy (xy), quarter copies (zw)
 uniform vec2 uQScale;   // 1 / (4 × quarter texture size)
 uniform float uViewH;
 
 vec2 regionPx(vec2 p) { return vec2(p.x - uSrc.x, (uViewH - p.y) - uSrc.y); }
 vec3 sharp(vec2 p) {
-  vec2 uv = clamp(regionPx(p) * uSrc.zw, uSrc.zw * 0.5, uSrcMax.xy);
+  vec2 uv = clamp(regionPx(p) * uSrc.zw, uSrcMin.xy, uSrcMax.xy);
   return texture(uSharp, uv).rgb;
 }
 `;
@@ -74,7 +75,7 @@ const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 ${SHARED}
 
 vec3 cell(sampler2D t, vec2 p) {
-  vec2 uv = clamp(regionPx(p) * uQScale, uQScale * 2.0, uSrcMax.zw);
+  vec2 uv = clamp(regionPx(p) * uQScale, uSrcMin.zw, uSrcMax.zw);
   return texture(t, uv).rgb;
 }
 
@@ -331,7 +332,7 @@ ${SHARED}
 float field(vec2 p) { return roundedFast(p, uCenter, uInner, uRadius); }
 
 vec3 frosted(vec2 p) {
-  vec2 uv = clamp(regionPx(p) * uQScale, uQScale * 2.0, uSrcMax.zw);
+  vec2 uv = clamp(regionPx(p) * uQScale, uSrcMin.zw, uSrcMax.zw);
   return texture(uBlur, uv).rgb;
 }
 vec3 look(vec2 p) { return uFrost > 0.0 ? mix(sharp(p), frosted(p), uFrost) : sharp(p); }
@@ -405,7 +406,8 @@ export const GLASS_DOWN_FS = /* glsl */ `#version 300 es
 precision highp float;
 uniform sampler2D uSrc;
 uniform vec2 uTexel;   // 1 / source texture size
-uniform vec2 uMaxUV;   // highest uv inside the source region
+uniform vec2 uMinUV;   // lowest uv inside the covered source region
+uniform vec2 uMaxUV;   // highest uv inside the covered source region
 in vec2 vUV;
 out vec4 outColor;
 void main() {
@@ -414,38 +416,44 @@ void main() {
   for (int j = 0; j < 2; j++)
     for (int i = 0; i < 2; i++) {
       vec2 uv = (base + vec2(float(i) * 2.0 - 1.0, float(j) * 2.0 - 1.0)) * uTexel;
-      s += texture(uSrc, clamp(uv, uTexel * 0.5, uMaxUV)).rgb;
+      s += texture(uSrc, clamp(uv, uMinUV, uMaxUV)).rgb;
     }
   outColor = vec4(s * 0.25, 1.0);
 }`;
 
-/** One direction of a Gaussian blur, kept inside the region. */
+/** One direction of a Gaussian blur, kept inside the region, using CPU-precomputed bilinear tap pairs. */
 export const GLASS_BLUR_FS = /* glsl */ `#version 300 es
 precision highp float;
 uniform sampler2D uSrc;
-uniform vec2 uStep;    // one texel along the blur, in uv
+uniform vec2 uStep;         // one texel along the blur, in uv
 uniform vec2 uMinUV;
 uniform vec2 uMaxUV;
-uniform float uSigma;  // texels
+uniform float uCenterWeight;
+uniform int uTapCount;
+uniform vec2 uTaps[20];     // x = normalized weight, y = texel offset
 in vec2 vUV;
 out vec4 outColor;
 void main() {
   vec2 uv = gl_FragCoord.xy / vec2(textureSize(uSrc, 0));
-  int r = int(min(ceil(uSigma * 3.0), 40.0));
-  float k = -0.5 / max(uSigma * uSigma, 1e-4);
-  vec3 sum = texture(uSrc, clamp(uv, uMinUV, uMaxUV)).rgb;
-  float wsum = 1.0;
-  // Pairs of taps read between texels, so one bilinear fetch stands for two.
-  for (int i = 1; i <= 40; i += 2) {
-    if (i > r) break;
-    float w0 = exp(float(i * i) * k), w1 = exp(float((i + 1) * (i + 1)) * k);
-    float w = w0 + w1;
-    float o = float(i) + w1 / max(w, 1e-6);
-    sum += w * (texture(uSrc, clamp(uv + uStep * o, uMinUV, uMaxUV)).rgb + texture(uSrc, clamp(uv - uStep * o, uMinUV, uMaxUV)).rgb);
-    wsum += 2.0 * w;
+  vec3 sum = texture(uSrc, clamp(uv, uMinUV, uMaxUV)).rgb * uCenterWeight;
+  for (int i = 0; i < 20; i++) {
+    if (i >= uTapCount) break;
+    vec2 tap = uTaps[i];
+    vec2 off = uStep * tap.y;
+    sum += tap.x * (texture(uSrc, clamp(uv + off, uMinUV, uMaxUV)).rgb + texture(uSrc, clamp(uv - off, uMinUV, uMaxUV)).rgb);
   }
-  outColor = vec4(sum / wsum, 1.0);
+  outColor = vec4(sum, 1.0);
 }`;
+
+const LENS_SPIRAL_GLSL = (() => {
+  const pts: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const ang = i * 2.39996;
+    const rr = Math.sqrt((i + 0.5) / 16);
+    pts.push(`vec2(${(rr * Math.cos(ang)).toFixed(7)}, ${(rr * Math.sin(ang)).toFixed(7)})`);
+  }
+  return `const vec2 LENS_SPIRAL[16] = vec2[16](${pts.join(', ')});`;
+})();
 
 /**
  * The lens a switch's or slider's knob turns into while it is held (iOS 26/27). Measured off the
@@ -475,6 +483,7 @@ uniform float uKnobShadow; // 1: the knob, solid, casts a slider knob's soft sha
 out vec4 outColor;
 
 ${SHARED}
+${LENS_SPIRAL_GLSL}
 
 float field(vec2 p) { return roundedFast(p, uCenter, uInner, uRadius); }
 
@@ -518,10 +527,7 @@ void main() {
       vec3 acc = vec3(0.0);
       float rad = 7.0 * uD * uFrost;
       for (int i = 0; i < 16; i++) {
-        float fi = float(i);
-        float ang = fi * 2.39996;
-        float rr = rad * sqrt((fi + 0.5) / 16.0);
-        acc += sharp(q + rr * vec2(cos(ang), sin(ang)));
+        acc += sharp(q + rad * LENS_SPIRAL[i]);
       }
       color = mix(sharp(q), acc / 16.0, min(1.0, uFrost * 3.0));
     } else {

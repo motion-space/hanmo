@@ -41,11 +41,13 @@ export function createContext(canvas: HTMLCanvasElement | OffscreenCanvas, opts:
   }) as GL | null;
   if (!gl) throw new Error('WebGL2 is not available');
   if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('EXT_color_buffer_float is not available');
+  gl.getExtension('OES_texture_float_linear');
   return gl;
 }
 
-function shader(gl: GL, type: number, src: string): WebGLShader {
-  const s = gl.createShader(type)!;
+function shader(gl: GL, type: number, src: string): WebGLShader | null {
+  const s = gl.createShader(type);
+  if (!s) return null;
   gl.shaderSource(s, src);
   gl.compileShader(s);
   return s;
@@ -54,6 +56,7 @@ function shader(gl: GL, type: number, src: string): WebGLShader {
 interface Linked {
   program: WebGLProgram;
   uniforms: Map<string, WebGLUniformLocation | null>;
+  values: Map<string, number[]>;
 }
 
 // Programs are kept for as long as their context: a sheet or a bowl made again (every time the
@@ -84,10 +87,22 @@ function begin(gl: GL, vs: string, fs: string, key: string): Started {
   if (!m) started.set(gl, (m = new Map()));
   const had = m.get(key);
   if (had && !gl.isContextLost() && gl.isProgram(had.program)) return had;
-  const p = gl.createProgram()!;
+  if (gl.isContextLost()) {
+    return had ?? { program: null as unknown as WebGLProgram, parts: [] };
+  }
+  const p = gl.createProgram();
+  const vsObj = shader(gl, gl.VERTEX_SHADER, vs);
+  const fsObj = shader(gl, gl.FRAGMENT_SHADER, fs);
+  if (!p || !vsObj || !fsObj) {
+    if (vsObj) gl.deleteShader(vsObj);
+    if (fsObj) gl.deleteShader(fsObj);
+    if (p) gl.deleteProgram(p);
+    if (gl.isContextLost()) return { program: null as unknown as WebGLProgram, parts: [] };
+    throw new Error('Failed to allocate WebGL shader/program');
+  }
   const parts: [WebGLShader, string][] = [
-    [shader(gl, gl.VERTEX_SHADER, vs), vs],
-    [shader(gl, gl.FRAGMENT_SHADER, fs), fs],
+    [vsObj, vs],
+    [fsObj, fs],
   ];
   for (const [s] of parts) gl.attachShader(p, s);
   gl.linkProgram(p);
@@ -119,7 +134,7 @@ function link(gl: GL, vs: string, fs: string): Linked {
     throw new Error(errMsg);
   }
   for (const [s] of parts) gl.deleteShader(s);
-  const made = { program: p, uniforms: new Map<string, WebGLUniformLocation | null>() };
+  const made: Linked = { program: p, uniforms: new Map<string, WebGLUniformLocation | null>(), values: new Map() };
   known.set(key, made);
   return made;
 }
@@ -160,41 +175,68 @@ export function fence(gl: GL): WebGLSync | null {
 export class Program {
   readonly program: WebGLProgram;
   private uniforms: Map<string, WebGLUniformLocation | null>;
+  private values: Map<string, number[]>;
 
   constructor(readonly gl: GL, vs: string, fs: string) {
     const made = link(gl, vs, fs);
     this.program = made.program;
     this.uniforms = made.uniforms;
+    this.values = made.values;
   }
 
   use() {
-    this.gl.useProgram(this.program);
+    if (this.program) this.gl.useProgram(this.program);
     return this;
   }
 
   loc(name: string) {
+    if (!this.program) return null!;
     if (!this.uniforms.has(name)) this.uniforms.set(name, this.gl.getUniformLocation(this.program, name));
     return this.uniforms.get(name)!;
   }
 
   i1(name: string, v: number) {
+    const last = this.values.get(name);
+    if (last && last[0] === v) return this;
+    if (last) last[0] = v;
+    else this.values.set(name, [v]);
     this.gl.uniform1i(this.loc(name), v);
     return this;
   }
   f1(name: string, v: number) {
+    const last = this.values.get(name);
+    if (last && last[0] === v) return this;
+    if (last) last[0] = v;
+    else this.values.set(name, [v]);
     this.gl.uniform1f(this.loc(name), v);
     return this;
   }
   f2(name: string, x: number, y: number) {
+    const last = this.values.get(name);
+    if (last && last[0] === x && last[1] === y) return this;
+    if (last) {
+      last[0] = x; last[1] = y;
+    } else this.values.set(name, [x, y]);
     this.gl.uniform2f(this.loc(name), x, y);
     return this;
   }
   f3(name: string, x: number, y: number, z: number) {
+    const last = this.values.get(name);
+    if (last && last[0] === x && last[1] === y && last[2] === z) return this;
+    if (last) {
+      last[0] = x; last[1] = y; last[2] = z;
+    } else this.values.set(name, [x, y, z]);
     this.gl.uniform3f(this.loc(name), x, y, z);
     return this;
   }
   f4(name: string, v: ArrayLike<number>) {
-    this.gl.uniform4f(this.loc(name), v[0], v[1], v[2], v[3]);
+    const x = v[0], y = v[1], z = v[2], w = v[3];
+    const last = this.values.get(name);
+    if (last && last[0] === x && last[1] === y && last[2] === z && last[3] === w) return this;
+    if (last) {
+      last[0] = x; last[1] = y; last[2] = z; last[3] = w;
+    } else this.values.set(name, [x, y, z, w]);
+    this.gl.uniform4f(this.loc(name), x, y, z, w);
     return this;
   }
   /** Binds `tex` to texture unit `unit` and points the sampler uniform at it. */
@@ -202,8 +244,7 @@ export class Program {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.uniform1i(this.loc(name), unit);
-    return this;
+    return this.i1(name, unit);
   }
 }
 
@@ -330,12 +371,12 @@ export function toHalf(v: number): number {
     mant = (mant | 0x800000) >>> (1 - exp);
     return sign | ((mant + 0x1000) >>> 13);
   }
-  if (exp >= 31) return sign | 0x7c00;
+  if (exp >= 31) return sign | 0x7bff;
   mant += 0x1000;
   if (mant & 0x800000) {
     mant = 0;
     exp++;
-    if (exp >= 31) return sign | 0x7c00;
+    if (exp >= 31) return sign | 0x7bff;
   }
   return sign | (exp << 10) | (mant >>> 13);
 }

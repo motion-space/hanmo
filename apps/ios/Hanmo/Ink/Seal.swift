@@ -1,3 +1,4 @@
+import Accelerate
 import SwiftUI
 import UIKit
 import simd
@@ -96,17 +97,24 @@ final class SealFace {
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
-    /// Three passes of a box come close enough to a Gaussian.
+    /// Three passes of a box come close enough to a Gaussian (exact Float arithmetic).
     static func blurred(_ source: [UInt8], width w: Int, height h: Int, radius r: Int) -> [UInt8] {
-        var a = source.map { Float($0) }, b = a
+        guard w > 0, h > 0, source.count == w * h, r > 0 else { return source }
+        let count = w * h
+        var a = [Float](repeating: 0, count: count)
+        for i in 0..<count { a[i] = Float(source[i]) }
+        var b = [Float](repeating: 0, count: count)
+        let invN = 1.0 / Float(2 * r + 1)
         let n = Float(2 * r + 1)
+        _ = invN
         for _ in 0..<3 {
             for y in 0..<h {
+                let row = y * w
                 var sum: Float = 0
-                for x in -r...r { sum += a[y * w + min(w - 1, max(0, x))] }
+                for x in -r...r { sum += a[row + min(w - 1, max(0, x))] }
                 for x in 0..<w {
-                    b[y * w + x] = sum / n
-                    sum += a[y * w + min(w - 1, x + r + 1)] - a[y * w + max(0, x - r)]
+                    b[row + x] = sum / n
+                    sum += a[row + min(w - 1, x + r + 1)] - a[row + max(0, x - r)]
                 }
             }
             for x in 0..<w {
@@ -118,7 +126,9 @@ final class SealFace {
                 }
             }
         }
-        return a.map { UInt8(min(255, max(0, $0))) }
+        var out = [UInt8](repeating: 0, count: count)
+        for i in 0..<count { out[i] = UInt8(min(255, max(0, a[i]))) }
+        return out
     }
 }
 
@@ -547,7 +557,9 @@ final class SealHand: ObservableObject {
             let v = (Float(y) + 0.5) / Float(h)
             for x in 0..<w {
                 let i = y * w + x
-                let m = Float(face.mask[i]) / 255
+                let rawM = face.mask[i], rawS = face.soft[i]
+                if rawM == 0 && rawS == 0 { continue }
+                let m = Float(rawM) / 255
                 if m > 0.5 { standing += 1 }
                 let u = (Float(x) + 0.5) / Float(w)
                 // Where the rocked face left the paper is no ruled line: stone, paste and paper
@@ -561,7 +573,7 @@ final class SealHand: ObservableObject {
                 if dep <= 0.01 { continue }
                 // Paste laid on too thick squeezes out past the cut edge once the weight comes down.
                 let flood = min(1, max(0, (on - 1.05) / 0.4)) * min(1, max(0, (down - 0.5) / 1.5))
-                let soft = Float(face.soft[i]) / 255
+                let soft = Float(rawS) / 255
                 let edge = min(1, max(0, (m * (1 - flood) + soft * 1.5 * flood - 0.5 + 0.35 * flood) * 6 + 0.5))
                 if edge <= 0 { continue }
                 let fx = Float(x) * k, fy = Float(y) * k

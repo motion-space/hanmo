@@ -5,8 +5,9 @@
 using namespace metal;
 
 static float2 swapHash(float2 p) {
-    p = float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)));
-    return fract(sin(p) * 43758.5453);
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031f, 0.1030f, 0.0973f));
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.xx + p3.yz) * p3.zy);
 }
 
 /// How far from the centre the edge of an `hs`-half-sized rectangle lies along `dir`.
@@ -100,7 +101,9 @@ static float crumpleHeight(float2 q) {
     float shade = mix(1.0, 0.56 + 0.56 * lit + 0.12 * glint, e);
     shade *= mix(1.0, 0.76 + 0.24 * smoothstep(0.0, 0.4, dome), e);
     float a = saturate(edge - rho + 0.5);
-    return half4(c.rgb * half(shade), c.a) * half(a);
+    half outA = c.a * half(a);
+    half3 outRGB = clamp(c.rgb * half(shade) * half(a), half3(0.0h), half3(outA));
+    return half4(outRGB, outA);
 }
 
 /// The sheet in `layer` (drawn `pad` below the top of the view) unrolled `t` of the way down
@@ -126,7 +129,7 @@ static float crumpleHeight(float2 q) {
                 float ny = sin(th), nz = -cos(th);
                 float lit = saturate(-0.35 * ny + 0.94 * nz);
                 float shade = 0.5 + 0.55 * lit + 0.12 * pow(lit, 24.0);
-                return half4(c.rgb * half(shade), c.a);
+                return half4(clamp(c.rgb * half(shade), half3(0.0h), half3(c.a)), c.a);
             }
         }
     }
@@ -148,6 +151,6 @@ static float crumpleHeight(float2 q) {
     // Never past the card's own edge, where there is nothing to see.
     float2 at = clamp(pos + amount * n, float2(0.5), size - 0.5);
     half4 c = layer.sample(at);
-    c.rgb += half(0.22 * amount / max(amplitude, 0.001)) * c.a;
+    c.rgb = clamp(c.rgb + half(0.22 * amount / max(amplitude, 0.001)) * c.a, half3(0.0h), half3(c.a));
     return c;
 }
