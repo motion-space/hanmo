@@ -84,6 +84,27 @@ describe('StrokeEngine', () => {
     const recordedDist = batch.contact.data[(batch.contact.count - 1) * STAMP_FLOATS + 7];
     expect(recordedDist).toBeCloseTo(rootMoved, 2);
   });
+
+  it('runs the hair tracks the way the brush goes, not the way it lies', () => {
+    // A pen laid over with its hairs pointing up the sheet, swept sideways (侧锋).
+    const flat = (x: number, time: number): BrushSample => ({ position: [x, 200], force: 0.7, altitude: 0.35, azimuth: [0, 1], time, isPencil: true });
+    const brush = new BrushState();
+    brush.load = 0.3;
+    const engine = new StrokeEngine(brush);
+    engine.begin(flat(100, 0));
+    for (let i = 1; i <= 40; i++) engine.move(flat(100 + i * 6, i / 120));
+    const { contact } = engine.takeStamps();
+    // Standing where it landed, the tracks lie as the hairs do.
+    expect(contact.data[15]).toBeCloseTo(1, 3);
+    // Once it is moving every footprint agrees: along the sweep, across the hairs.
+    for (let i = Math.floor(contact.count / 2); i < contact.count; i++) {
+      const at = i * STAMP_FLOATS;
+      expect(contact.data[at + 14]).toBeGreaterThan(0.999);
+      expect(Math.abs(contact.data[at + 15])).toBeLessThan(0.02);
+      // …while the footprint itself still lies along the pen: tip well above the root.
+      expect(contact.data[at + 3] - contact.data[at + 1]).toBeGreaterThan(contact.data[at + 5]);
+    }
+  });
 });
 
 describe('StrokeEngine speed while the hand keeps moving', () => {

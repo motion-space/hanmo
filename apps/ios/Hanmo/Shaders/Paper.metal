@@ -114,7 +114,7 @@ struct Stamp {
     float4 tipRoot; // tip.xy, root.xy (sim px)
     float4 radii;   // tip radius, root radius, dryness, distance along stroke
     float4 pigment; // rgb pigment, a water
-    float4 misc;    // edge raggedness, bristle seed, axis.xy
+    float4 misc;    // edge raggedness, bristle seed, the way the hairs are drawn over the paper (xy)
     float4 extra;   // how far a wet edge feathers into the paper (px), thickness of the gold
 };
 
@@ -189,6 +189,8 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
 
     // Bristles: the tuft is many hairs, each carrying its own amount of ink. Their tracks stay
     // coherent along the stroke, and break up into 飞白 as the brush runs dry or moves fast.
+    // They run the way the brush goes, not the way it lies: laid over and swept sideways, each
+    // footprint would otherwise rule its own hairs across the sweep, a comb of parallel lines.
     float2 axis = s.misc.zw;
     float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
     float hairs = 7.0 + s.radii.y * 0.5;

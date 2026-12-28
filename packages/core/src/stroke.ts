@@ -106,7 +106,14 @@ export class StrokeEngine {
   private press = 0;
   /** 0…1: how far a hand with no force sensor has sunk the brush in by lingering (顿笔). */
   private dwell = 0;
-  private axis: Vec2 = [0, -1];
+  /**
+   * The way the hairs are being drawn over the paper, which is what their tracks follow: the way
+   * the brush is going, not the way it lies. Laid over and swept sideways (侧锋), the hairs still
+   * trail along the sweep.
+   */
+  private track: Vec2 = [0, -1];
+  /** Whether the brush has moved yet in this stroke; until then the tracks lie as the hairs do. */
+  private tracking = false;
   private speed = 0;
   private lastTime = 0;
   private startTime = 0;
@@ -242,7 +249,8 @@ export class StrokeEngine {
     this.press = this.targetPress(s) * 0.5;
     this.width = this.footprintWidth(this.press, this.tilt(s));
     const al = len(s.azimuth[0], s.azimuth[1]);
-    this.axis = al > 0.1 ? [s.azimuth[0] / al, s.azimuth[1] / al] : [0.5, 0.86];
+    this.track = al > 0.1 ? [s.azimuth[0] / al, s.azimuth[1] / al] : [0.5, 0.86];
+    this.tracking = false;
     this.deposit(this.root, this.tip, this.width, 0);
   }
 
@@ -304,6 +312,7 @@ export class StrokeEngine {
       const totalStep = segLength + this.pendingStep;
       this.pendingStep = 0;
       this.heading = [sx / segLength, sy / segLength];
+      this.steer(this.heading, segLength);
       this.speed += (segLength / dt - this.speed) * 0.35;
       const spacing = Math.max(0.75, Math.min(this.width, newWidth) * 0.09);
       const count = Math.max(1, Math.ceil(segLength / spacing));
@@ -323,6 +332,7 @@ export class StrokeEngine {
     } else if (len(this.aim[0] - this.root[0], this.aim[1] - this.root[1]) > 0.35 && segLength > 1e-4) {
       // High-rate slow drag: keep advancing root smoothly instead of freezing in place.
       this.heading = [sx / segLength, sy / segLength];
+      this.steer(this.heading, segLength);
       this.speed += (segLength / dt - this.speed) * 0.35;
       this.root = newRoot;
       this.tip = newTip;
@@ -344,6 +354,24 @@ export class StrokeEngine {
     }
     const last = LIFT_TIME + FLICK_TIME * this.flick;
     this.momentum = Math.max(this.speed, this.momentum * Math.exp(-dt / last));
+  }
+
+  /**
+   * Turns the tracks of the hairs the way the brush has just gone, `step` px of it. They come
+   * round within a tenth of the brush's width, so a tremor of the hand does not shake them, and
+   * every footprint of a straight run agrees on where each hair went.
+   */
+  private steer(to: Vec2, step: number) {
+    if (!this.tracking) {
+      this.tracking = true;
+      this.track = [to[0], to[1]];
+      return;
+    }
+    const k = 1 - Math.exp(-step / Math.max(1, 0.1 * this.width));
+    const x = this.track[0] + (to[0] - this.track[0]) * k, y = this.track[1] + (to[1] - this.track[1]) * k;
+    const l = len(x, y);
+    // Doubling straight back passes through nothing: take the new way at once.
+    this.track = l > 1e-3 ? [x / l, y / l] : [to[0], to[1]];
   }
 
   /** 0…1: how much the stroke is one that ends in a flick, those that leave to the left or upwards. */
@@ -379,6 +407,7 @@ export class StrokeEngine {
       const wi = w * f;
       r[0] += along[0] * stepLength;
       r[1] += along[1] * stepLength;
+      this.steer(along, stepLength);
       const bx = tp[0] - r[0], by = tp[1] - r[1];
       const bl = len(bx, by);
       const leash = wi * 0.85;
@@ -507,9 +536,6 @@ export class StrokeEngine {
     const dryness = this.currentDryness;
     const rootRadius = Math.max(0.6, w * 0.5);
     const tipRadius = Math.max(0.4, w * 0.11);
-    const dx = r[0] - tp[0], dy = r[1] - tp[1];
-    const dl = len(dx, dy);
-    if (dl > 0.5) this.axis = [dx / dl, dy / dl];
     const pg = this.brush.dye;
     const body = this.brush.body;
     const feather = ((this.paper.absorbency * Math.min(1, water / 1.5) * 5 * this.pxPerCM) / 36) * (1 - body);
@@ -523,7 +549,7 @@ export class StrokeEngine {
     s[4] = tipRadius; s[5] = rootRadius; s[6] = seep ? 0 : dryness; s[7] = this.distance;
     s[8] = pg[0] * pigment; s[9] = pg[1] * pigment; s[10] = pg[2] * pigment; s[11] = water;
     // A seeping brush soaks in everywhere, with no bristle gaps.
-    s[12] = seep ? 0 : rough; s[13] = this._seed; s[14] = this.axis[0]; s[15] = this.axis[1];
+    s[12] = seep ? 0 : rough; s[13] = this._seed; s[14] = this.track[0]; s[15] = this.track[1];
     s[16] = feather;
     s[17] = 4.2 * this.brush.metal * (0.6 + 0.4 * Math.min(1, this.brush.load / 0.3)); s[18] = 0; s[19] = 0;
   }
