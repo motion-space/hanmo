@@ -137,7 +137,7 @@ export class SheetPainter {
       .f4('uHover', [0, 0, 0, 0])
       .f4('uMisc', [paper.flecks, 0, w / Math.max(h, 1), 1])
       .f1('uViewH', H)
-      .f4('uGold', [0, w / k, h / k, 0])
+      .f4('uGold', [0, w / k, h / k, paper.even ? 1 : 0])
       .tex('uWet', 0, none)
       .tex('uDry', 1, none)
       .tex('uPaperT', 2, fibre.tex)

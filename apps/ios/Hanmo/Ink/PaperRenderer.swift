@@ -1332,7 +1332,7 @@ final class PaperRenderer {
             fineBounds: sampleBounds(fineContent), strokeBounds: sampleBounds(fineBox),
             guideGrid: layout.map { SIMD4(Float($0.origin.x), Float($0.origin.y), Float($0.cell.x), Float($0.cell.y)) } ?? SIMD4(0, 0, 1, 1),
             guideGap: SIMD4(Float(layout?.gap.x ?? 0), Float(layout?.gap.y ?? 0), decorTex == nil ? 0 : 1, diamond ? 1 : 0),
-            gold: SIMD4(hasGold ? 1 : 0, Float(width) / max(pxPerCM, 1), Float(height) / max(pxPerCM, 1), 0))
+            gold: SIMD4(hasGold ? 1 : 0, Float(width) / max(pxPerCM, 1), Float(height) / max(pxPerCM, 1), paper.even ? 1 : 0))
         enc.setRenderPipelineState(compositePSO)
         enc.setFragmentTexture(wet[cur], index: 0)
         enc.setFragmentTexture(dry[cur], index: 1)

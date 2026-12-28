@@ -100,6 +100,8 @@ struct PaperKind: Identifiable, Codable, Hashable {
     var fiber: Double
     /// 洒金
     var flecks: Double
+    /// 底色处处一样：不受桌上那层柔光，导出的底就是 tint 本身
+    var even = false
 
     var localizedName: String { localized(name) }
     var localizedDetail: String { localized(detail) }
@@ -115,6 +117,8 @@ struct PaperKind: Identifiable, Codable, Hashable {
                   guide: RGB(0.70, 0.22, 0.14), absorbency: 0.6, grain: 0.8, friction: 0.8, fiber: 0.9, flecks: 0),
         PaperKind(id: "sajin", name: "洒金红宣", detail: "熟宣加工，喜庆题字", tint: RGB(0.74, 0.13, 0.10),
                   guide: RGB(0.93, 0.76, 0.36), absorbency: 0.1, grain: 0.3, friction: 0.3, fiber: 0.25, flecks: 1),
+        PaperKind(id: "bai", name: "白纸", detail: "纯白底，便于导出后再用", tint: RGB(1, 1, 1),
+                  guide: RGB(0.72, 0.2, 0.15), absorbency: 0.3, grain: 0.35, friction: 0.4, fiber: 0, flecks: 0, even: true),
     ]
 
     static func find(_ id: String) -> PaperKind { presets.first { $0.id == id } ?? presets[0] }

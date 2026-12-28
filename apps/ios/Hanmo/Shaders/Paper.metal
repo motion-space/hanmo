@@ -485,7 +485,7 @@ struct CompU {
     float4 fineBounds, strokeBounds; // UV bounds that can sample nonzero detail
     float4 guideGrid;  // first cell's top left uv.xy, cell size uv.xy
     float4 guideGap;   // gap between cells uv.xy, decoration on (z), 斗方 diamond paper (w)
-    float4 gold;       // gold on the sheet (0/1), sheet size in cm
+    float4 gold;       // gold on the sheet (0/1), sheet size in cm, the same light all over (0/1)
 };
 
 static float lineMask(float dist, float halfWidth) {
@@ -735,7 +735,8 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
         col *= 1.0 - u.hover.w * 0.3 * (1.0 - u.hover.z * 0.6) * exp(-dot(d, d) / (rad * rad));
     }
 
-    // Soft light falling across the desk.
-    col *= 0.97 + 0.05 * (1.0 - uv.y) - 0.02 * uv.x;
+    // Soft light falling across the desk. A paper that is to be one colour all over is left
+    // as it is, so its ground comes out the colour it was given.
+    if (u.gold.w < 0.5) col *= 0.97 + 0.05 * (1.0 - uv.y) - 0.02 * uv.x;
     return float4(col * cover, cover);
 }

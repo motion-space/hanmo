@@ -987,7 +987,7 @@ export class PaperRenderer {
       .f4('uHover', this.hover)
       .f4('uMisc', [p.flecks, bare ? 2 : shadow ? 1 : 0, this.width / Math.max(this.height, 1), guides ? 1 : 0])
       .f1('uViewH', viewH)
-      .f4('uGold', [this.hasGold ? 1 : 0, this.width / (this.pxPerCM || 36), this.height / (this.pxPerCM || 36), 0])
+      .f4('uGold', [this.hasGold ? 1 : 0, this.width / (this.pxPerCM || 36), this.height / (this.pxPerCM || 36), p.even ? 1 : 0])
       .f4('uFineBounds', sampleBounds(this.fineContent))
       .f4('uStrokeBounds', sampleBounds(this.fineBox))
       .tex('uWet', 0, this.wet[this.cur].tex)
