@@ -275,6 +275,38 @@ describe('StrokeEngine lifting off without a force sensor', () => {
   });
 });
 
+describe('hair tracks', () => {
+  /** The direction each footprint's hairs leave their tracks in, for a line drawn to the right. */
+  const tracks = (over: Partial<BrushSample>) => {
+    const brush = new BrushState();
+    brush.load = 0.12;
+    brush.stabilizer = 0;
+    const engine = new StrokeEngine(brush);
+    const at = (i: number) => ({ ...sample(100 + i * 3, 100, i / 240, 0.5), ...over });
+    engine.begin(at(0), 0.5);
+    for (let i = 1; i <= 60; i++) engine.move(at(i));
+    engine.end();
+    const { contact } = engine.takeStamps();
+    return Array.from({ length: contact.count }, (_, i) => {
+      const s = contact.data.subarray(i * STAMP_FLOATS, (i + 1) * STAMP_FLOATS);
+      return { turn: s[19], axis: Math.atan2(s[15], s[14]) };
+    });
+  };
+
+  it('follow the axis of the tuft, exactly, at a normal writing angle and under a finger', () => {
+    expect(tracks({ azimuth: [0, 1] }).every((t) => t.turn === 0)).toBe(true);
+    expect(tracks({ isPencil: false, azimuth: [0, 0] }).every((t) => t.turn === 0)).toBe(true);
+  });
+
+  it('follow the travel when a brush laid over is swept sideways', () => {
+    const side = tracks({ altitude: 0.5, azimuth: [0, 1] }).slice(1);
+    // The tuft does lie across the stroke…
+    expect(side.some((t) => Math.abs(t.axis) > 0.7)).toBe(true);
+    // …but its tracks run along it.
+    for (const t of side) expect(Math.abs(Math.sin(t.axis + t.turn))).toBeLessThan(1e-3);
+  });
+});
+
 describe('BrushState', () => {
   it('dips up to full and scrapes back to the floor', () => {
     const b = new BrushState();

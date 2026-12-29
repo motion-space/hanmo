@@ -26,7 +26,8 @@ export interface BrushSample {
 
 /**
  * Floats per brush footprint; matches the instanced attributes of the stamp shaders:
- * tipRoot(4) radii(4) pigment(4) misc(4) extra(4: feather, gold film thickness).
+ * tipRoot(4) radii(4) pigment(4) misc(4) extra(4: feather, gold film thickness, unused, turn of
+ * the hair tracks from the axis).
  */
 export const STAMP_FLOATS = 20;
 
@@ -84,6 +85,10 @@ const LEAN: Vec2 = [-0.62, -0.78];
 const ENTRY_TIME = 0.12;
 /** …or after travelling this share of the brush's full width. */
 const ENTRY_LENGTH = 0.3;
+/** Share of the footprint's width over which the direction of travel is evened out, for `turn`. */
+const DRIFT_LENGTH = 0.35;
+/** The tilt by which the hair tracks have turned all the way from the tuft to the travel. */
+const TURN_TILT = 0.3;
 /**
  * How far a pen's hairs run on past where it left the glass, against a finger's. The pen has
  * already told how it lifted, so they need not guess as far.
@@ -111,6 +116,10 @@ export class StrokeEngine {
   /** 0…1: how far a hand with no force sensor has sunk the brush in by lingering (顿笔). */
   private dwell = 0;
   private axis: Vec2 = [0, -1];
+  /** Where the brush has been heading over the last stretch; zero until it sets off. See `turn`. */
+  private drift: Vec2 = [0, 0];
+  /** How far the pen is laid over, as of the last sample: see `tilt`. */
+  private laid = 0;
   private speed = 0;
   private lastTime = 0;
   private startTime = 0;
@@ -254,6 +263,8 @@ export class StrokeEngine {
     this.dwell = 0;
     this.momentum = 0;
     this.heading = [0, 1];
+    this.drift = [0, 0];
+    this.laid = this.tilt(s);
     this.pendingStep = 0;
     this._seed = seed ?? Math.random();
     this.entry = this.entryAt(s.time);
@@ -294,6 +305,7 @@ export class StrokeEngine {
     const lag = target > this.press ? 0.028 + 0.05 * (1 - this.entry) : 0.018;
     this.press += (target - this.press) * (1 - Math.exp(-dt / lag));
     const tiltAmount = this.tilt(s);
+    this.laid = tiltAmount;
     const newWidth = this.footprintWidth(this.press, tiltAmount);
     const leash = newWidth * (0.85 + 1.3 * tiltAmount) * (0.8 + 0.4 * this.softness);
 
@@ -334,6 +346,7 @@ export class StrokeEngine {
         const tp: Vec2 = [this.tip[0] + (newTip[0] - this.tip[0]) * t, this.tip[1] + (newTip[1] - this.tip[1]) * t];
         const w = this.width + (newWidth - this.width) * t;
         this.distance += distStep;
+        this.follow(this.heading, distStep, w);
         this.deposit(r, tp, w, inkStep);
       }
       this.root = newRoot;
@@ -347,6 +360,7 @@ export class StrokeEngine {
       this.tip = newTip;
       this.width = newWidth;
       this.distance += segLength;
+      this.follow(this.heading, segLength, newWidth);
       this.pendingStep += segLength;
       const spacing = Math.max(0.75, newWidth * 0.09);
       if (this.pendingStep >= spacing) {
@@ -403,6 +417,7 @@ export class StrokeEngine {
       const leash = wi * 0.85;
       if (bl > leash) tp = [r[0] + (bx / bl) * leash, r[1] + (by / bl) * leash];
       this.distance += stepLength;
+      this.follow(along, stepLength, wi);
       this.deposit([...r], tp, wi, stepLength);
     }
     this.root = r;
@@ -475,6 +490,25 @@ export class StrokeEngine {
 
   // MARK: Deposition
 
+  private follow(along: Vec2, step: number, w: number) {
+    const k = 1 - Math.exp(-step / Math.max(1, DRIFT_LENGTH * w));
+    this.drift = [this.drift[0] + (along[0] - this.drift[0]) * k, this.drift[1] + (along[1] - this.drift[1]) * k];
+  }
+
+  /**
+   * Radians from the axis of the tuft to the way its hairs' tracks run. A hair leaves its track
+   * along the travel. Held normally the tuft trails the hand, so its axis says as much, and this
+   * is exactly 0. Laid over (侧锋) it can be swept sideways: tracks drawn along the axis would lie
+   * across the stroke, and each footprint would show as one tooth of a comb.
+   */
+  private get turn() {
+    const f = Math.min(1, this.laid / TURN_TILT);
+    const [dx, dy] = this.drift;
+    if (f <= 0 || len(dx, dy) < 1e-3) return 0;
+    const [ax, ay] = this.axis;
+    return Math.atan2(ax * dy - ay * dx, ax * dx + ay * dy) * f * f * (3 - 2 * f);
+  }
+
   private get speedN() {
     return Math.min(1.5, this.speed / (this.pxPerCM * 60));
   }
@@ -544,6 +578,6 @@ export class StrokeEngine {
     // A seeping brush soaks in everywhere, with no bristle gaps.
     s[12] = seep ? 0 : rough; s[13] = this._seed; s[14] = this.axis[0]; s[15] = this.axis[1];
     s[16] = feather;
-    s[17] = 4.2 * this.brush.metal * (0.6 + 0.4 * Math.min(1, this.brush.load / 0.3)); s[18] = 0; s[19] = 0;
+    s[17] = 4.2 * this.brush.metal * (0.6 + 0.4 * Math.min(1, this.brush.load / 0.3)); s[18] = 0; s[19] = this.turn;
   }
 }

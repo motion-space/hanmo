@@ -115,7 +115,7 @@ struct Stamp {
     float4 radii;   // tip radius, root radius, dryness, distance along stroke
     float4 pigment; // rgb pigment, a water
     float4 misc;    // edge raggedness, bristle seed, axis.xy
-    float4 extra;   // how far a wet edge feathers into the paper (px), thickness of the gold
+    float4 extra;   // how far a wet edge feathers into the paper (px), thickness of the gold, 1 if it is white, turn of the hair tracks
 };
 
 struct StampV {
@@ -165,6 +165,15 @@ static float4 paperAt(texture2d<float> paper, float2 p) {
 
 // How much of the footprint actually touches the paper at this pixel.
 //
+// The way the hairs' tracks run: the axis of the tuft, turned towards the travel when the brush is
+// laid over (StrokeEngine.turn). Unturned it is the axis itself, to the bit.
+static float2 hairAxis(Stamp s) {
+    float turn = s.extra.w;
+    if (turn == 0.0) return s.misc.zw;
+    float c = cos(turn), n = sin(turn);
+    return float2(s.misc.z * c - s.misc.w * n, s.misc.z * n + s.misc.w * c);
+}
+
 // `p` is in sim px whatever the target; `pt` is the paper there and `edge` half the width of an
 // edge in sim px, so the same footprint can be laid down at any resolution.
 static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
@@ -180,7 +189,8 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
 
     // Coverage thins steadily with dryness. At 1 the wettest hairs still draw unbroken tracks,
     // so a fast dry stroke stays a stroke; only past that does the brush stop marking.
-    float dry = s.radii.z;
+    // Swept sideways, the belly of the tuft follows its point over the same paper, and wets it better.
+    float dry = max(0.0, s.radii.z - 0.08 * abs(sin(s.extra.w)));
     float t = 0.24 + 0.4 * dry - 0.55 * (1.0 - smoothstep(0.0, 0.12, dry));
     float soft = 0.035 + 0.03 * saturate(dry);
     // With no contact the mark is empty. With its entire mask below zero,
@@ -189,7 +199,7 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
 
     // Bristles: the tuft is many hairs, each carrying its own amount of ink. Their tracks stay
     // coherent along the stroke, and break up into 飞白 as the brush runs dry or moves fast.
-    float2 axis = s.misc.zw;
+    float2 axis = hairAxis(s);
     float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
     float hairs = 7.0 + s.radii.y * 0.5;
     // Distance along the stroke at this pixel rather than at the stamp, so that neighbouring
@@ -212,7 +222,7 @@ static float stampFilm(Stamp s, float2 p, float c) {
     float d = teardrop(p, s.tipRoot.xy, s.tipRoot.zw, s.radii.x, s.radii.y);
     float dome = sin(1.5708 * saturate(-d / (0.6 * s.radii.y)));
     // The hairs of stampContact.
-    float2 axis = s.misc.zw;
+    float2 axis = hairAxis(s);
     float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
     float hairs = 7.0 + s.radii.y * 0.5;
     float along = s.radii.w + dot(p - s.tipRoot.zw, axis);

@@ -156,6 +156,10 @@ final class StrokeEngine {
     /// 0…1: how far a hand with no force sensor has sunk the brush in by lingering (顿笔).
     private var dwell: Float = 0
     private var axis = SIMD2<Float>(0, -1)
+    /// Where the brush has been heading over the last stretch; zero until it sets off. See `turn`.
+    private var drift = SIMD2<Float>()
+    /// How far the Pencil is laid over, as of the last sample: see `tilt(_:)`.
+    private var laid: Float = 0
     private var travel = SIMD2<Float>(0, 1)
     private var pendingStep: Float = 0
     private var speed: Float = 0
@@ -187,6 +191,10 @@ final class StrokeEngine {
     /// How far a Pencil's hairs run on past where it left the glass, against a finger's. The
     /// Pencil has already told how it lifted, so they need not guess as far.
     private static let penCarry: Float = 0.6
+    /// Share of the footprint's width over which the direction of travel is evened out, for `turn`.
+    private static let driftLength: Float = 0.35
+    /// The tilt by which the hair tracks have turned all the way from the tuft to the travel.
+    private static let turnTilt: Float = 0.3
     /// 0…1: how far a Pencil has come into the stroke. A brush lands on the very point of its
     /// hairs, so the footprint opens from nothing over the first stretch however hard the Pencil
     /// hits the glass; held still, it opens in place instead.
@@ -287,6 +295,8 @@ final class StrokeEngine {
         dwell = 0
         momentum = 0
         travel = SIMD2(0, 1)
+        drift = .zero
+        laid = tilt(s)
         pendingStep = 0
         seed = fixedSeed ?? Float.random(in: 0...1)
         entry = entryAt(s.time)
@@ -322,6 +332,7 @@ final class StrokeEngine {
         let lag: Float = target > press ? 0.028 + 0.05 * (1 - entry) : 0.018
         press += (target - press) * (1 - exp(-dt / lag))
         let tiltAmount = tilt(s)
+        laid = tiltAmount
         let newWidth = footprintWidth(press: press, tilt: tiltAmount)
         let leash = newWidth * (0.85 + 1.3 * tiltAmount) * (0.8 + 0.4 * softness)
 
@@ -360,6 +371,7 @@ final class StrokeEngine {
                 let tp = tip + (newTip - tip) * t
                 let w = width + (newWidth - width) * t
                 distance += distStep
+                follow(travel, step: distStep, width: w)
                 deposit(root: r, tip: tp, width: w, stepLength: inkStep)
             }
             root = newRoot
@@ -372,6 +384,7 @@ final class StrokeEngine {
             tip = newTip
             width = newWidth
             distance += segLength
+            follow(travel, step: segLength, width: newWidth)
             pendingStep += segLength
             let spacing = max(0.75, newWidth * 0.09)
             if pendingStep >= spacing {
@@ -425,6 +438,7 @@ final class StrokeEngine {
             let leash = wi * 0.85
             if backLength > leash { tp = r + back / backLength * leash }
             distance += stepLength
+            follow(along, step: stepLength, width: wi)
             deposit(root: r, tip: tp, width: wi, stepLength: stepLength)
         }
         root = r
@@ -493,6 +507,20 @@ final class StrokeEngine {
     }
 
     // MARK: Deposition
+
+    private func follow(_ along: SIMD2<Float>, step: Float, width w: Float) {
+        drift += (along - drift) * (1 - exp(-step / max(1, Self.driftLength * w)))
+    }
+
+    /// Radians from the axis of the tuft to the way its hairs' tracks run. A hair leaves its track
+    /// along the travel. Held normally the tuft trails the hand, so its axis says as much, and this
+    /// is exactly 0. Laid over (侧锋) it can be swept sideways: tracks drawn along the axis would
+    /// lie across the stroke, and each footprint would show as one tooth of a comb.
+    private var turn: Float {
+        let f = min(1, laid / Self.turnTilt)
+        guard f > 0, simd_length(drift) >= 1e-3 else { return 0 }
+        return atan2(axis.x * drift.y - axis.y * drift.x, simd_dot(axis, drift)) * f * f * (3 - 2 * f)
+    }
 
     private var speedN: Float { min(1.5, speed / (pxPerCM * 60)) }
 
@@ -570,6 +598,6 @@ final class StrokeEngine {
             pigment: SIMD4(pg.x, pg.y, pg.z, water),
             misc: SIMD4(rough, seed, axis.x, axis.y),
             extra: SIMD4(feather, 4.2 * (brush.metal + brush.chalk + 0.6 * standing) * (0.6 + 0.4 * min(1, load / 0.3)),
-                         brush.isWhite || standing > 0 ? 1 : 0, 0))
+                         brush.isWhite || standing > 0 ? 1 : 0, turn))
     }
 }

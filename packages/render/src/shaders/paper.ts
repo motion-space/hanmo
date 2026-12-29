@@ -80,7 +80,7 @@ layout(location = 0) in vec4 aTipRoot; // tip.xy, root.xy (sim px)
 layout(location = 1) in vec4 aRadii;   // tip radius, root radius, dryness, distance along stroke
 layout(location = 2) in vec4 aPigment; // rgb pigment, a water
 layout(location = 3) in vec4 aMisc;    // edge raggedness, bristle seed, axis.xy
-layout(location = 4) in vec4 aExtra;   // how far a wet edge feathers into the paper (px), thickness of the gold
+layout(location = 4) in vec4 aExtra;   // how far a wet edge feathers into the paper (px), thickness of the gold, unused, turn of the hair tracks
 layout(location = 5) in vec2 aCorner;  // per vertex: 0/1 corners of the quad
 uniform vec2 uSimSize;
 flat out vec4 sTipRoot;
@@ -123,6 +123,15 @@ vec4 paperAt(sampler2D paper, vec2 p) {
   return texelFetch(paper, clamp(ivec2(p), ivec2(0), sz - 1), 0);
 }
 
+// The way the hairs' tracks run: the axis of the tuft, turned towards the travel when the brush is
+// laid over (StrokeEngine.turn). Unturned it is the axis itself, to the bit.
+vec2 hairAxis() {
+  float turn = sExtra.w;
+  if (turn == 0.0) return sMisc.zw;
+  float c = cos(turn), s = sin(turn);
+  return vec2(sMisc.z * c - sMisc.w * s, sMisc.z * s + sMisc.w * c);
+}
+
 // Set by stampContact: how far inside the footprint the pixel is, and how loaded its hair.
 float contactDepth, contactCarry;
 
@@ -134,7 +143,7 @@ float stampContact(vec2 p, vec4 pt, float edge) {
   float cov = 1.0 - smoothstep(-edge - feather * 0.35, edge + feather, d + sMisc.x * ((grain - 0.5) * 4.0 + (pt.r - 0.4) * 3.0));
 
   // Bristles: each hair carries its own amount of ink; tracks stay coherent along the stroke.
-  vec2 axis = sMisc.zw;
+  vec2 axis = hairAxis();
   float lat = dot(p - sTipRoot.zw, vec2(-axis.y, axis.x)) / max(sRadii.y, 0.5);
   float hairs = 7.0 + sRadii.y * 0.5;
   float along = sRadii.w + dot(p - sTipRoot.zw, axis);
@@ -144,7 +153,8 @@ float stampContact(vec2 p, vec4 pt, float edge) {
   contactDepth = -d;
   contactCarry = carry;
 
-  float dry = sRadii.z;
+  // Swept sideways, the belly of the tuft follows its point over the same paper, and wets it better.
+  float dry = max(0.0, sRadii.z - 0.08 * abs(sin(sExtra.w)));
   float t = 0.24 + 0.4 * dry - 0.55 * (1.0 - smoothstep(0.0, 0.12, dry));
   float soft = 0.035 + 0.03 * saturate(dry);
   float hairShare = 0.62 + 0.2 * saturate(dry);
