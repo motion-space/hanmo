@@ -373,14 +373,10 @@ final class SnowLayer {
             // ledge in its column has room.
             if let g = grid {
                 dust += step * Float(g.cols) * 0.3
+                let dustAmount = g.depth * 0.075
                 while dust >= 1 {
                     dust -= 1
-                    let x = Int.random(in: 0..<g.cols)
-                    var y = Int.random(in: 0..<g.rows)
-                    for _ in 0..<g.rows {
-                        if g.isLedge(x, y), g.settle(x, y, amount: g.depth * 0.075, spread: 3) { break }
-                        y = y + 1 == g.rows ? 0 : y + 1
-                    }
+                    g.settleDust(amount: dustAmount, spread: 3)
                 }
             }
         }
@@ -569,14 +565,23 @@ private final class SnowGrid {
     /// The deepest the snow lies, in cells.
     let depth: Float
     private let sheetW: Float, sheetH: Float
-    let maskTex: MTLTexture
+    private var maskRing: [MTLTexture] = []
+    private var maskTurn = 0
+    private var maskDirtyRing: [[Box]] = [[], [], []]
+    private var needsFlush = false
+    var maskTex: MTLTexture { maskRing[maskTurn] }
     /// The ink's cover is drawn into this, a cell to a pixel, and read from it.
     let coverTex: MTLTexture
     private(set) var ink: [UInt8] = []
     private var snow: [Float] = []
+    private var roomCache: [Float] = []
+    private var colLedges: [[Int]] = []
+    private var colRoomSum: [Float] = []
+    private var colLyingSum: [Float] = []
+    private var roomSum: Float = 0
+    private var lyingSum: Float = 0
     private(set) var mask: [UInt8] = []
     private(set) var hasSnow = false
-    private var dirtyMask: [Box] = []
     /// A lump being gathered from neighbouring cells that lost their footing.
     private var shedding: (x: Int, y: Int, first: Int, sum: Float, top: Float)?
     /// Lumps that have come off, for the layer to let fall.
@@ -599,50 +604,99 @@ private final class SnowGrid {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: cols, height: rows, mipmapped: false)
         d.storageMode = .shared
         d.usage = [.shaderRead]
-        guard let maskTex = device.makeTexture(descriptor: d) else { return nil }
+        var ring: [MTLTexture] = []
+        ring.reserveCapacity(3)
+        for _ in 0..<3 {
+            guard let tex = device.makeTexture(descriptor: d) else { return nil }
+            ring.append(tex)
+        }
         d.usage = [.shaderRead, .renderTarget]
         guard let coverTex = device.makeTexture(descriptor: d) else { return nil }
-        self.maskTex = maskTex
+        self.maskRing = ring
         self.coverTex = coverTex
     }
 
     /// Takes the whole sheet's ink as just drawn into `coverTex` and heaps the drifts
     /// `settled` full on it. Off the main thread, before anything else is asked of the grid.
     func fillIn(settled: Float) {
-        ink = [UInt8](repeating: 0, count: cols * rows)
-        snow = [Float](repeating: 0, count: cols * rows)
-        mask = [UInt8](repeating: 0, count: cols * rows)
+        let count = cols * rows
+        ink = [UInt8](repeating: 0, count: count)
+        snow = [Float](repeating: 0, count: count)
+        roomCache = [Float](repeating: 0, count: count)
+        colLedges = Array(repeating: [], count: cols)
+        colRoomSum = [Float](repeating: 0, count: cols)
+        colLyingSum = [Float](repeating: 0, count: cols)
+        roomSum = 0
+        lyingSum = 0
+        mask = [UInt8](repeating: 0, count: count)
         ink.withUnsafeMutableBytes { raw in
             coverTex.getBytes(raw.baseAddress!, bytesPerRow: cols, from: MTLRegionMake2D(0, 0, cols, rows), mipmapLevel: 0)
         }
-        if settled > 0 {
-            for y in 0..<rows {
-                for x in 0..<cols where isLedge(x, y) {
-                    let h = room(x, y) * settled
-                    if h > 0 {
-                        snow[y * cols + x] = h
-                        hasSnow = true
-                    }
+        for x in 0..<cols {
+            var ys: [Int] = []
+            for y in 0..<rows where isLedge(x, y) {
+                ys.append(y)
+            }
+            colLedges[x] = ys
+        }
+        for x in 0..<cols {
+            var cRoom: Float = 0
+            var cLying: Float = 0
+            for y in colLedges[x] {
+                let r = computeRoom(x, y)
+                let idx = y * cols + x
+                roomCache[idx] = r
+                cRoom += r
+                if settled > 0, r > 0 {
+                    let h = r * settled
+                    snow[idx] = h
+                    cLying += h
                 }
             }
-            if hasSnow { repaint((0, 0, cols, rows)) }
+            colRoomSum[x] = cRoom
+            colLyingSum[x] = cLying
+            roomSum += cRoom
+            lyingSum += cLying
         }
-        dirtyMask.removeAll()
-        maskTex.replace(region: MTLRegionMake2D(0, 0, cols, rows), mipmapLevel: 0, withBytes: mask, bytesPerRow: cols)
+        hasSnow = lyingSum > 1e-4
+        if hasSnow { repaint((0, 0, cols, rows)) }
+        for slot in 0..<maskRing.count {
+            maskDirtyRing[slot].removeAll()
+            maskRing[slot].replace(region: MTLRegionMake2D(0, 0, cols, rows), mipmapLevel: 0, withBytes: mask, bytesPerRow: cols)
+        }
+        needsFlush = false
     }
 
-    /// How full the drifts are, taken all together, 0…1; from every `step`th column when a
-    /// rough answer will do.
+    /// How full the drifts are, taken all together, 0…1.
     func fill(every step: Int = 1) -> Float {
-        guard hasSnow else { return 0 }
-        var lying: Float = 0, most: Float = 0
-        for x in stride(from: 0, to: cols, by: step) {
-            for y in 0..<rows where isLedge(x, y) {
-                lying += snow[y * cols + x]
-                most += room(x, y)
+        guard hasSnow, roomSum > 0 else { return 0 }
+        return min(1, max(0, lyingSum / roomSum))
+    }
+
+    /// Fast column-ledge dust settlement: skips blank columns and full sheets in `O(1)`.
+    func settleDust(amount: Float, spread: Int) {
+        guard roomSum > 0, lyingSum < roomSum * 0.999 else { return }
+        let x = Int.random(in: 0..<cols)
+        let ys = colLedges[x]
+        guard !ys.isEmpty else { return }
+        let yStart = Int.random(in: 0..<rows)
+        var startIdx = 0
+        var lo = 0, hi = ys.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if ys[mid] < yStart { lo = mid + 1 } else { hi = mid }
+        }
+        startIdx = lo < ys.count ? lo : 0
+        let n = ys.count
+        for k in 0..<n {
+            let y = ys[(startIdx + k) % n]
+            let idx = y * cols + x
+            let cap = roomCache[idx]
+            if cap > 0, snow[idx] < cap * 0.97 {
+                _ = settle(x, y, amount: amount, spread: spread)
+                return
             }
         }
-        return most > 0 ? min(1, lying / most) : 0
     }
 
     // MARK: The grid
@@ -655,13 +709,24 @@ private final class SnowGrid {
     /// The top of a stroke in column `x`, at `y` or within `reach` cells of it.
     private func ledge(near y: Int, column x: Int, reach: Int) -> Int? {
         guard x >= 0, x < cols else { return nil }
-        if y >= 0, y < rows, isLedge(x, y) { return y }
-        guard reach > 0 else { return nil }
-        for d in 1...reach {
-            if y - d >= 0, y - d < rows, isLedge(x, y - d) { return y - d }
-            if y + d >= 0, y + d < rows, isLedge(x, y + d) { return y + d }
+        let ys = colLedges[x]
+        guard !ys.isEmpty else { return nil }
+        var lo = 0, hi = ys.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if ys[mid] < y { lo = mid + 1 } else { hi = mid }
         }
-        return nil
+        var best: Int?
+        var bestDist = reach
+        if lo < ys.count {
+            let d = ys[lo] - y
+            if d <= bestDist { bestDist = d; best = ys[lo] }
+        }
+        if lo > 0 {
+            let d = y - ys[lo - 1]
+            if d <= bestDist { best = ys[lo - 1] }
+        }
+        return best
     }
 
     private func lattice(_ i: Int, _ j: Int) -> Float {
@@ -708,7 +773,7 @@ private final class SnowGrid {
 
     /// How deep the snow can lie on the ledge at (x, y), in cells: the full depth on a level
     /// top, less the steeper the edge runs and towards the end of a stroke.
-    private func room(_ x: Int, _ y: Int) -> Float {
+    private func computeRoom(_ x: Int, _ y: Int) -> Float {
         func steep(_ dx: Int) -> Float {
             guard let other = ledge(near: y, column: x + dx, reach: 7) else { return 3 }
             return Float(abs(other - y)) / 2
@@ -721,11 +786,22 @@ private final class SnowGrid {
         return min(depth * flat * (0.66 + 0.5 * swell(x, y)), max(1.3, 0.68 * girth(x, y)))
     }
 
+    @inline(__always)
+    private func setSnow(_ x: Int, _ y: Int, _ newValue: Float) {
+        let idx = y * cols + x
+        let old = snow[idx]
+        guard newValue != old else { return }
+        let delta = newValue - old
+        snow[idx] = newValue
+        colLyingSum[x] = max(0, colLyingSum[x] + delta)
+        lyingSum = max(0, lyingSum + delta)
+    }
+
     /// Lays `amount` cells of snow on the ledge at (x, y) and, thinning out, on the ledges
     /// beside it. False when the ledge is full.
     func settle(_ x: Int, _ y: Int, amount: Float, spread: Int) -> Bool {
         let i = y * cols + x
-        let most = room(x, y)
+        let most = roomCache[i]
         guard most > 0, snow[i] < most * 0.97 else { return false }
         var lowest = y, highest = y
         var at = y
@@ -737,13 +813,15 @@ private final class SnowGrid {
                 at = yy
                 let t = Float(step) / Float(spread + 1)
                 let j = yy * cols + xx
-                let full = room(xx, yy)
-                if snow[j] < full { snow[j] = min(full, snow[j] + amount * (0.5 + 0.5 * cos(t * .pi))) }
+                let full = roomCache[j]
+                if snow[j] < full {
+                    setSnow(xx, yy, min(full, snow[j] + amount * (0.5 + 0.5 * cos(t * .pi))))
+                }
                 lowest = max(lowest, yy)
                 highest = min(highest, yy)
             }
         }
-        hasSnow = true
+        hasSnow = lyingSum > 1e-4
         repaint((x - spread - 2, highest - Int(depth) - 3, x + spread + 3, lowest + 5))
         return true
     }
@@ -791,23 +869,30 @@ private final class SnowGrid {
                 }
             }
         }
-        dirtyMask.append((x0, y0, x1, y1))
+        for slot in 0..<maskDirtyRing.count {
+            maskDirtyRing[slot].append((x0, y0, x1, y1))
+        }
+        needsFlush = true
     }
 
-    /// Sends the cells of the mask that were drawn again to the GPU.
+    /// Sends the cells of the mask that were drawn again to the next ring-buffered GPU texture.
     func flush() {
-        guard !dirtyMask.isEmpty else { return }
-        var boxes = dirtyMask
-        dirtyMask.removeAll(keepingCapacity: true)
+        guard needsFlush else { return }
+        needsFlush = false
+        maskTurn = (maskTurn + 1) % maskRing.count
+        var boxes = maskDirtyRing[maskTurn]
+        maskDirtyRing[maskTurn].removeAll(keepingCapacity: true)
+        guard !boxes.isEmpty else { return }
         if boxes.count > 24 {
             var all = boxes[0]
             for b in boxes.dropFirst() { all = (min(all.x0, b.x0), min(all.y0, b.y0), max(all.x1, b.x1), max(all.y1, b.y1)) }
             boxes = [all]
         }
+        let targetTex = maskRing[maskTurn]
         mask.withUnsafeBytes { raw in
             for b in boxes {
-                maskTex.replace(region: MTLRegionMake2D(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0), mipmapLevel: 0,
-                                withBytes: raw.baseAddress! + b.y0 * cols + b.x0, bytesPerRow: cols)
+                targetTex.replace(region: MTLRegionMake2D(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0), mipmapLevel: 0,
+                                  withBytes: raw.baseAddress! + b.y0 * cols + b.x0, bytesPerRow: cols)
             }
         }
     }
@@ -846,31 +931,63 @@ private final class SnowGrid {
                 }
             }
         }
-        guard bottom > y0, hasSnow else { return }
+        guard bottom > y0 else { return }
         // A cell is a ledge by the cell above it, so the row under the change may have changed too.
         let y1 = min(rows, bottom + 1)
         var lost = false
-        for x in x0..<x1 {
-            for y in y0..<y1 {
-                let i = y * cols + x
-                let height = snow[i]
-                guard height > 0, !isLedge(x, y) else { continue }
-                snow[i] = 0
-                lost = true
-                // Wet ink creeps: an edge that moved by a cell or two keeps its snow.
-                var kept = false
-                for dy in [-1, 1, -2, 2] where y + dy >= 0 && y + dy < rows {
-                    let j = (y + dy) * cols + x
-                    if isLedge(x, y + dy), snow[j] == 0 {
-                        snow[j] = height
-                        kept = true
-                        break
+        if hasSnow {
+            for x in x0..<x1 {
+                for y in y0..<y1 {
+                    let i = y * cols + x
+                    let height = snow[i]
+                    guard height > 0, !isLedge(x, y) else { continue }
+                    setSnow(x, y, 0)
+                    lost = true
+                    // Wet ink creeps: an edge that moved by a cell or two keeps its snow.
+                    var kept = false
+                    for dy in [-1, 1, -2, 2] where y + dy >= 0 && y + dy < rows {
+                        let j = (y + dy) * cols + x
+                        if isLedge(x, y + dy), snow[j] == 0 {
+                            setSnow(x, y + dy, height)
+                            kept = true
+                            break
+                        }
                     }
+                    if !kept { shed(x, y, height) }
                 }
-                if !kept { shed(x, y, height) }
             }
+            dropShed()
         }
-        dropShed()
+        // Refresh compact column ledges and cached `room` capacities across affected columns.
+        for x in x0..<x1 {
+            for oldY in colLedges[x] { roomCache[oldY * cols + x] = 0 }
+            var ys: [Int] = []
+            for y in 0..<rows where isLedge(x, y) { ys.append(y) }
+            colLedges[x] = ys
+        }
+        let reach = max(4, Int(depth / 0.68) + 3)
+        let rx0 = max(0, x0 - reach), rx1 = min(cols, x1 + reach)
+        for x in rx0..<rx1 {
+            var cRoom: Float = 0
+            var cLying: Float = 0
+            for y in colLedges[x] {
+                let idx = y * cols + x
+                let r = computeRoom(x, y)
+                roomCache[idx] = r
+                cRoom += r
+                cLying += snow[idx]
+            }
+            roomSum = max(0, roomSum + cRoom - colRoomSum[x])
+            lyingSum = max(0, lyingSum + cLying - colLyingSum[x])
+            colRoomSum[x] = cRoom
+            colLyingSum[x] = cLying
+        }
+        if lyingSum <= 1e-4 {
+            lyingSum = 0
+            hasSnow = false
+        } else {
+            hasSnow = true
+        }
         if lost { repaint((x0 - 2, y0 - Int(depth * 1.2) - 3, x1 + 2, y1 + Int(0.3 * depth) + 3)) }
     }
 

@@ -9,17 +9,19 @@ enum CoupletPictures {
     static func picture(_ work: Artwork, store: ArtworkStore, guides: Bool, paper: Bool, maxSide: Int) -> UIImage? {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
         guard let renderer = PaperRenderer(device: device) else { return nil }
-        let size = simulationSize(widthCM: work.widthCM, heightCM: work.heightCM)
+        let size = simulationSize(widthCM: work.widthCM, heightCM: work.heightCM, maxSide: Double(renderer.maxTextureSide))
         let screenPxPerCM = 132.0 * Double(UIScreen.main.nativeScale) / 2.54
+        let diamond = work.couplet?.spec.single == true
         renderer.paper = work.paper
         renderer.resize(width: size.width, height: size.height, detail: Float(screenPxPerCM / size.pxPerCM))
         renderer.pxPerCM = Float(size.pxPerCM)
         renderer.guide = work.guide
+        renderer.diamond = diamond
         if let decor = work.printedDecor {
             renderer.setDecorImage(DecorPainter.image(decor, widthCM: work.widthCM, heightCM: work.heightCM,
                                                       layout: work.guide.layout(widthCM: work.widthCM, heightCM: work.heightCM),
                                                       longSide: min(6144, max(renderer.fineWidth, renderer.fineHeight)),
-                                                      diamond: work.couplet?.spec.single == true))
+                                                      diamond: diamond))
         }
         // Ink written at another size cannot be laid on this one: the sheet goes out blank.
         if work.inkWidth == size.width, work.inkHeight == size.height, let ink = store.loadInk(for: work) {

@@ -5,4 +5,4 @@ export { DeskPainter, type PaintedDesk } from './surface';
 export { SheetPainter, sheetShaders, type SheetPicture } from './sheet';
 export { GlassRenderer, type GlassSpec, type GlassStyle, type IRect } from './glass';
 export { Painter, type RectStyle, type SpriteStyle } from './painter';
-export { SnowLayer } from './snow';
+export { SnowLayer, SnowGrid } from './snow';

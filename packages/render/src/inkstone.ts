@@ -52,14 +52,15 @@ export class Inkstone {
   private drawnTip: Vec2 | null = null;
   private impulse = 0;
   private lastFrame = 0;
+  private simClock = 0;
   private flowUntil = 0;
-  private dyeUntil = 0;
+  private hadFlow = false;
   private poolDye = 0;
   private rippleUntil = 0;
   private filmUntil = 0;
   private dirty = true;
   private steppedOnce = false;
-  private lastWaterMurk: Vec2 | [number, number, number];
+  private lastWaterMurk: [number, number, number];
   private readonly start = now();
   private disposed = false;
 
@@ -105,7 +106,7 @@ export class Inkstone {
     this.wave = [t(), t()];
     this.dvg = t(f.r16f);
     this.film = [t(f.r16f, FILM_GRID), t(f.r16f, FILM_GRID)];
-    this.lastWaterMurk = brush.waterMurk;
+    this.lastWaterMurk = [brush.waterMurk[0], brush.waterMurk[1], brush.waterMurk[2]];
     for (const x of [...this.vel, ...this.prs, ...this.dye, ...this.wave, ...this.film, this.dvg]) x.clear();
   }
 
@@ -121,13 +122,13 @@ export class Inkstone {
     if (this.disposed) return;
     for (const x of [...this.vel, ...this.prs, ...this.dye, ...this.wave, this.dvg]) x.clear();
     this.flowUntil = 0;
-    this.dyeUntil = 0;
+    this.hadFlow = false;
     this.poolDye = 0;
     this.rippleUntil = 0;
     this.velocity[0] = 0;
     this.velocity[1] = 0;
     this.impulse = 0;
-    this.lastWaterMurk = this.brush.waterMurk;
+    this.lastWaterMurk = [this.brush.waterMurk[0], this.brush.waterMurk[1], this.brush.waterMurk[2]];
     this.dirty = true;
   }
 
@@ -140,17 +141,18 @@ export class Inkstone {
       this.touching ||
       (this.tuftVisible && !this.hovering) ||
       t < this.flowUntil ||
-      (this.poolDye > 0 && t < this.dyeUntil) ||
+      this.poolDye >= 0.003 ||
       t < this.rippleUntil ||
       t < this.filmUntil
     );
   }
 
   wake() {
-    if (this.water && this.brush.waterMurk !== this.lastWaterMurk) {
-      this.lastWaterMurk = this.brush.waterMurk;
-      if (this.brush.waterMurk[0] === 0 && this.brush.waterMurk[1] === 0 && this.brush.waterMurk[2] === 0) {
-        this.clearLiquid();
+    if (this.water) {
+      const m = this.brush.waterMurk, prev = this.lastWaterMurk;
+      if (m[0] !== prev[0] || m[1] !== prev[1] || m[2] !== prev[2]) {
+        this.lastWaterMurk = [m[0], m[1], m[2]];
+        if (m[0] === 0 && m[1] === 0 && m[2] === 0) this.clearLiquid();
       }
     }
     this.dirty = true;
@@ -184,9 +186,13 @@ export class Inkstone {
       this.velocity = [0, 0];
       if (this.radius(uv) < POOL_RADIUS) this.impulse -= 0.35 + 0.5 * this.press;
     } else {
-      const dt = Math.max(1 / 480, time - this.lastTouchTime);
+      const rawDT = time - this.lastTouchTime;
       const dx = uv[0] - this.tipUV[0], dy = uv[1] - this.tipUV[1];
-      this.velocity = [this.velocity[0] + (dx / dt - this.velocity[0]) * 0.4, this.velocity[1] + (dy / dt - this.velocity[1]) * 0.4];
+      if (rawDT > 1e-4 || dx * dx + dy * dy > 1e-9) {
+        const dt = Math.max(1 / 480, rawDT);
+        this.velocity = [this.velocity[0] + (dx / dt - this.velocity[0]) * 0.4, this.velocity[1] + (dy / dt - this.velocity[1]) * 0.4];
+        this.lastTouchTime = time;
+      }
       const r = this.radius(uv);
       if (!this.water && r >= POOL_RADIUS && r < OUTER_RADIUS) {
         // 逼墨: drawing the tuft over the wall presses ink out of it.
@@ -197,7 +203,7 @@ export class Inkstone {
         this.impulse -= 0.2;
       }
     }
-    this.lastTouchTime = time;
+    if (began) this.lastTouchTime = time;
     this.tipUV = uv;
     this.height = 0;
     this.tuftVisible = true;
@@ -293,7 +299,7 @@ export class Inkstone {
     this.steppedOnce = true;
     const gl = this.gl;
     const t = now();
-    const dt = this.lastFrame > 0 ? Math.min(0.05, t - this.lastFrame) : 1 / 60;
+    const dt = this.lastFrame > 0 ? Math.min(0.05, Math.max(0, t - this.lastFrame)) : 1 / 60;
     this.lastFrame = t;
 
     // Once lifted, the brush leaves the picture unless the pointer keeps hovering.
@@ -304,6 +310,14 @@ export class Inkstone {
     if (inPool) {
       if (this.water) releasing = this.brush.rinse(dt, Math.min(1, speed * 1.2));
       else this.brush.dip(dt, this.press);
+    }
+
+    const fixedDT = 1 / 60;
+    this.simClock = Math.min(this.simClock + dt, 3 * fixedDT);
+    let simSteps = 0;
+    while (this.simClock >= fixedDT && simSteps < 3) {
+      this.simClock -= fixedDT;
+      simSteps++;
     }
 
     const kind = this.brush.kind;
@@ -323,7 +337,7 @@ export class Inkstone {
     this.uBrushB[0] = inPool ? 1 : 0;
     this.uBrushB[1] = this.press;
     this.uBrushB[2] = rootRadius * 1.6 + 0.035;
-    this.uBrushB[3] = dt;
+    this.uBrushB[3] = fixedDT;
 
     this.uFilm[0] = onWall ? this.filmLevel : 0;
     this.uFilm[1] = this.height;
@@ -367,75 +381,99 @@ export class Inkstone {
 
     const injectingDye = inPool && (this.water ? releasing : speed > 1e-4);
     if (inPool && speed > 1e-4) this.flowUntil = t + 6;
-    if (injectingDye) {
-      this.poolDye = 1;
-      this.dyeUntil = t + 6;
-    }
+    if (injectingDye) this.poolDye = 1;
     if (rippleImpulse !== 0) this.rippleUntil = t + 5;
     if (onWall && this.filmLevel > 0.001) this.filmUntil = t + 6;
 
-    this.drawnTip = onWall ? [this.tipUV[0], this.tipUV[1]] : null;
-    this.filmLevel = 0;
-    this.impulse = 0;
-
     const runFlow = t < this.flowUntil;
-    const runDye = this.poolDye > 0 && (t < this.dyeUntil || runFlow);
+    if (!runFlow && this.hadFlow) {
+      this.hadFlow = false;
+      this.vel[0].clear();
+      this.vel[1].clear();
+      this.prs[0].clear();
+      this.prs[1].clear();
+    } else if (runFlow) {
+      this.hadFlow = true;
+    }
+    const runDye = this.poolDye >= 0.003 || runFlow;
     const runFilm = t < this.filmUntil;
     const runWave = t < this.rippleUntil;
 
-    if (runFlow || runDye || runFilm || runWave) {
+    if (simSteps > 0 && (runFlow || runDye || runFilm || runWave)) {
       gl.bindVertexArray(this.vao);
       gl.disable(gl.BLEND);
-      gl.disable(gl.SCISSOR_TEST);
       const P = this.programs;
-      if (runFlow) {
-        this.run(P.advect, this.vel[1], 'uVel', this.vel[0]);
-        this.swap(this.vel);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.dvg.fbo);
-        gl.viewport(0, 0, GRID, GRID);
-        P.divergence.use().f4('uPx', this.uPx).tex('uVel', 0, this.vel[0].tex);
-        drawFullscreen(gl);
-
-        P.jacobi.use().f4('uPx', this.uPx).tex('uDvg', 1, this.dvg.tex);
-        for (let i = 0; i < 14; i++) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.prs[1].fbo);
-          P.jacobi.tex('uPrs', 0, this.prs[0].tex);
-          drawFullscreen(gl);
-          this.swap(this.prs);
+      // Pool passes only ever have nonzero liquid inside [24..168, 24..168] of the 192×192 grid.
+      const poolLo = 24, poolSpan = GRID - 48;
+      for (let s = 0; s < simSteps; s++) {
+        if (runFlow || runDye || runWave) {
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(poolLo, poolLo, poolSpan, poolSpan);
         }
+        if (runFlow) {
+          this.run(P.advect, this.vel[1], 'uVel', this.vel[0]);
+          this.swap(this.vel);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.dvg.fbo);
+          gl.viewport(0, 0, GRID, GRID);
+          P.divergence.use().f4('uPx', this.uPx).tex('uVel', 0, this.vel[0].tex);
+          drawFullscreen(gl);
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.vel[1].fbo);
-        P.project.use().f4('uPx', this.uPx).tex('uVel', 0, this.vel[0].tex).tex('uPrs', 1, this.prs[0].tex);
-        drawFullscreen(gl);
-        this.swap(this.vel);
-      }
-      if (runDye) {
-        this.run(P.dye, this.dye[1], 'uDye', this.dye[0], 'uVel', this.vel[0]);
-        this.swap(this.dye);
-        if (!injectingDye) {
-          this.poolDye *= Math.max(0, 1 - (this.gold ? 0.12 : 0.35) * dt);
-          if (this.poolDye < 0.003) {
-            this.dye[0].clear();
-            this.dye[1].clear();
-            this.poolDye = 0;
-            this.dyeUntil = 0;
+          P.jacobi.use().f4('uPx', this.uPx).tex('uDvg', 1, this.dvg.tex);
+          for (let i = 0; i < 14; i++) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.prs[1].fbo);
+            P.jacobi.tex('uPrs', 0, this.prs[0].tex);
+            drawFullscreen(gl);
+            this.swap(this.prs);
+          }
+
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.vel[1].fbo);
+          P.project.use().f4('uPx', this.uPx).tex('uVel', 0, this.vel[0].tex).tex('uPrs', 1, this.prs[0].tex);
+          drawFullscreen(gl);
+          this.swap(this.vel);
+        }
+        if (runDye) {
+          this.run(P.dye, this.dye[1], 'uDye', this.dye[0], 'uVel', this.vel[0]);
+          this.swap(this.dye);
+          if (!injectingDye && this.poolDye > 0) {
+            this.poolDye *= Math.max(0, 1 - (this.gold ? 0.12 : 0.35) * fixedDT);
+            if (this.poolDye < 0.003) {
+              gl.disable(gl.SCISSOR_TEST);
+              this.dye[0].clear();
+              this.dye[1].clear();
+              this.poolDye = 0;
+              gl.enable(gl.SCISSOR_TEST);
+              gl.scissor(poolLo, poolLo, poolSpan, poolSpan);
+            }
           }
         }
-      }
-      if (runFilm) {
-        this.run(P.film, this.film[1], 'uFilmT', this.film[0]);
-        this.swap(this.film);
-      }
-      if (runWave) {
-        this.run(P.wave, this.wave[1], 'uWave', this.wave[0]);
-        this.swap(this.wave);
+        if (runWave) {
+          this.run(P.wave, this.wave[1], 'uWave', this.wave[0]);
+          this.swap(this.wave);
+        }
+        gl.disable(gl.SCISSOR_TEST);
+        if (runFilm) {
+          this.run(P.film, this.film[1], 'uFilmT', this.film[0]);
+          this.swap(this.film);
+        }
+        // Only apply one-shot wall trail and ripple impulse on the first sub-step.
+        this.uFilm[0] = 0;
+        this.uPrev[2] = 0;
+        this.uBrushInk[3] = inPool ? -0.03 * Math.min(speed, 2) : 0;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.drawnTip = onWall ? [this.tipUV[0], this.tipUV[1]] : null;
+      this.filmLevel = 0;
+      this.impulse = 0;
+    } else if (!runFlow && !runDye && !runFilm && !runWave) {
+      this.drawnTip = onWall ? [this.tipUV[0], this.tipUV[1]] : null;
+      this.filmLevel = 0;
+      this.impulse = 0;
     }
 
-    // A resting brush stops dragging the ink.
-    this.velocity[0] *= 0.82;
-    this.velocity[1] *= 0.82;
+    // Frame-rate-independent velocity damping (0.82 per 1/60s frame).
+    const damp = Math.pow(0.82, dt * 60);
+    this.velocity[0] *= damp;
+    this.velocity[1] *= damp;
     if (Math.hypot(this.velocity[0], this.velocity[1]) < 1e-5) {
       this.velocity[0] = 0;
       this.velocity[1] = 0;

@@ -2,7 +2,7 @@
 // 边框、角花、天头地脚) on a clear ground, for the renderer to print between paper and ink. The site
 // only shows it on the works that come with it; the pictures they use are in public/decor.
 import { host } from '../host';
-import { add, LCG_A, LCG_C, mul, or, shr, toNumber, u64, type U64 } from '../u64';
+import { LCG_A, LCG_C, u64 } from '../u64';
 import { guideLayout, type Decor, type DecorTone, type GuideConfig } from '@hanmo/core';
 
 type RGB = [number, number, number];
@@ -76,28 +76,43 @@ function canvas(w: number, h: number) {
   return c;
 }
 
-/** A picture's mask filled with the colour, the accent's blue under its lines. */
-async function tinted(asset: Asset, color: RGB): Promise<HTMLCanvasElement | null> {
+const tintedCache = new Map<string, Promise<HTMLCanvasElement | null>>();
+
+/** A picture's mask filled with the colour, the accent's blue under its lines (cached by asset & tone). */
+function tinted(asset: Asset, color: RGB): Promise<HTMLCanvasElement | null> {
   const file = asset.file!;
-  const [m, accent] = await Promise.all([mask(file), asset.duo ? mask(`${file}-accent`) : Promise.resolve(null)]);
-  if (!m) return null;
-  const c = canvas(m.width, m.height);
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = css(color);
-  ctx.fillRect(0, 0, c.width, c.height);
-  ctx.globalCompositeOperation = 'destination-in';
-  ctx.drawImage(m, 0, 0);
-  if (accent) {
-    const layer = canvas(m.width, m.height);
-    const l = layer.getContext('2d')!;
-    l.fillStyle = css(ACCENT);
-    l.fillRect(0, 0, layer.width, layer.height);
-    l.globalCompositeOperation = 'destination-in';
-    l.drawImage(accent, 0, 0, layer.width, layer.height);
-    ctx.globalCompositeOperation = 'destination-over';
-    ctx.drawImage(layer, 0, 0);
+  const key = `${file}|${color[0]},${color[1]},${color[2]}`;
+  let cached = tintedCache.get(key);
+  if (cached) return cached;
+  cached = Promise.all([mask(file), asset.duo ? mask(`${file}-accent`) : Promise.resolve(null)]).then(([m, accent]) => {
+    if (!m) {
+      tintedCache.delete(key);
+      return null;
+    }
+    const c = canvas(m.width, m.height);
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = css(color);
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.drawImage(m, 0, 0);
+    if (accent) {
+      const layer = canvas(m.width, m.height);
+      const l = layer.getContext('2d')!;
+      l.fillStyle = css(ACCENT);
+      l.fillRect(0, 0, layer.width, layer.height);
+      l.globalCompositeOperation = 'destination-in';
+      l.drawImage(accent, 0, 0, layer.width, layer.height);
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.drawImage(layer, 0, 0);
+    }
+    return c;
+  });
+  if (tintedCache.size >= 24) {
+    const oldest = tintedCache.keys().next().value;
+    if (oldest !== undefined) tintedCache.delete(oldest);
   }
-  return c;
+  tintedCache.set(key, cached);
+  return cached;
 }
 
 // MARK: Cells
@@ -118,7 +133,7 @@ function cells(guide: GuideConfig, widthCM: number, heightCM: number): Rect[] {
  * The decoration of a sheet `widthCM` × `heightCM` with `guide`'s cells, `longSide` pixels
  * along its longer side, premultiplied; null if there is nothing to draw.
  */
-export async function decorPicture(decor: Decor | null | undefined, widthCM: number, heightCM: number, guide: GuideConfig, longSide: number): Promise<ImageBitmap | null> {
+export async function decorPicture(decor: Decor | null | undefined, widthCM: number, heightCM: number, guide: GuideConfig, longSide: number): Promise<HTMLCanvasElement | null> {
   if (!decor || widthCM <= 0 || heightCM <= 0 || !(longSide > 0)) return null;
   const slots = [decor.ground, decor.cell, decor.edge, decor.corner, decor.ends].map(find);
   if (slots.every((a) => !a)) return null;
@@ -180,7 +195,7 @@ export async function decorPicture(decor: Decor | null | undefined, widthCM: num
     const cornerReach = cornerA ? inset + cornerSide : 0;
     drawEmblem(ctx, endsPic, paper, edgeClear, cornerReach);
   }
-  return createImageBitmap(c, { premultiplyAlpha: 'premultiply' });
+  return c;
 }
 
 const insetRect = (r: Rect, d: number): Rect => ({ x: r.x + d, y: r.y + d, w: r.w - 2 * d, h: r.h - 2 * d });
@@ -220,15 +235,39 @@ function drawGround(ctx: Ctx, asset: Asset, image: HTMLCanvasElement | null, rec
   leaf(ctx, asset.id === 'lengjin', rect, leafSeed);
 }
 
-/** The same numbers for the same seed, as on iOS (a 64-bit LCG). */
-class Seeded {
-  private seed: U64;
+const A0 = LCG_A.lo & 0xffff;
+const A1 = LCG_A.lo >>> 16;
+const A_LO = LCG_A.lo;
+const A_HI = LCG_A.hi;
+const C_LO = LCG_C.lo;
+const C_HI = LCG_C.hi;
+const TWO32 = 4294967296;
+const INV_2_53 = 1 / 2 ** 53;
+
+/** The same numbers for the same seed, as on iOS (a 64-bit LCG), with zero heap allocations. */
+export class Seeded {
+  private hi: number;
+  private lo: number;
   constructor(seed: number) {
-    this.seed = or(u64(Math.max(0, Math.trunc(seed))), u64(1));
+    const init = u64(Math.max(0, Math.trunc(seed)));
+    this.hi = init.hi;
+    this.lo = (init.lo | 1) >>> 0;
   }
   unit() {
-    this.seed = add(mul(this.seed, LCG_A), LCG_C);
-    return toNumber(shr(this.seed, 11)) / 2 ** 53;
+    const lo = this.lo, hi = this.hi;
+    const s0 = lo & 0xffff, s1 = lo >>> 16;
+    const p0 = s0 * A0;
+    const t1 = (p0 >>> 16) + s0 * A1 + s1 * A0;
+    const mLo = (((t1 & 0xffff) << 16) | (p0 & 0xffff)) >>> 0;
+    const mHi = (Math.floor(t1 / 65536) + Math.imul(s1, A1) + Math.imul(lo, A_HI) + Math.imul(hi, A_LO)) >>> 0;
+    const nextLo = mLo + C_LO;
+    const nextHi = (mHi + C_HI + (nextLo >= TWO32 ? 1 : 0)) >>> 0;
+    const uLo = nextLo >>> 0;
+    this.lo = uLo;
+    this.hi = nextHi;
+    const topHi = nextHi >>> 11;
+    const topLo = ((uLo >>> 11) | (nextHi << 21)) >>> 0;
+    return (topHi * TWO32 + topLo) * INV_2_53;
   }
 }
 

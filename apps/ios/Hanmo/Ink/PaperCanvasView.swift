@@ -22,7 +22,7 @@ final class CanvasController: ObservableObject {
     @Published fileprivate(set) var sealAway = false
     /// The pen is writing with a brush that has no ink left on it.
     var onDry: (() -> Void)?
-    var hasDrawingTouch: Bool { view?.hasDrawingTouch == true }
+    @Published fileprivate(set) var hasDrawingTouch = false
     /// 字帖: the copybook is being placed, so the pen moves it about instead of writing.
     @Published fileprivate(set) var placingCopybook = false
     /// The copybook was moved, sized or turned by hand on the sheet.
@@ -121,7 +121,8 @@ final class CanvasController: ObservableObject {
         // The sheet without its paper is straight alpha and the snow premultiplied: they are
         // put together here rather than blended on the GPU.
         let space = CGColorSpaceCreateDeviceRGB()
-        let info = CGBitmapInfo.byteOrder32Little.rawValue | (paper ? CGImageAlphaInfo.noneSkipFirst : CGImageAlphaInfo.premultipliedFirst).rawValue
+        let alphaInfo: CGImageAlphaInfo = (!paper || renderer.diamond) ? .premultipliedFirst : .noneSkipFirst
+        let info = CGBitmapInfo.byteOrder32Little.rawValue | alphaInfo.rawValue
         guard let ctx = CGContext(data: nil, width: base.width, height: base.height, bitsPerComponent: 8, bytesPerRow: base.width * 4,
                                   space: space, bitmapInfo: info) else { return image }
         let all = CGRect(x: 0, y: 0, width: base.width, height: base.height)
@@ -188,9 +189,15 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     private static let zoomBackDuration: CFTimeInterval = 0.35
     private var drawingTouch: UITouch? {
         // Writing jolts the device too; the vessels stay asleep through it.
-        didSet { DeskMotion.shared.writing = drawingTouch != nil }
+        didSet {
+            let active = drawingTouch != nil
+            DeskMotion.shared.writing = active
+            if controller?.hasDrawingTouch != active {
+                controller?.hasDrawingTouch = active
+            }
+        }
     }
-    fileprivate var hasDrawingTouch: Bool { drawingTouch != nil }
+    private var lastStrokeSample: BrushSample?
     private var pencilSeen = false
     private var strokeHasSnapshot = false
     private var demo: DemoPlayer?
@@ -201,6 +208,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     private var lastPinchPoint: CGPoint = .zero
     /// The finished picture, kept between frames so that only what changed is drawn again.
     private var cache: MTLTexture?
+    private var scissorGrid: [UInt8] = []
     private var needsFull = true
     private var drawnHover = SIMD4<Float>(repeating: 0)
     private var frameCount = 0
@@ -382,7 +390,15 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     func layOut(widthCM: Double, heightCM: Double, ink: Data?, fine: Data? = nil, recording: InkRecording? = nil) {
         guard let renderer else { return }
-        let size = simulationSize(widthCM: widthCM, heightCM: heightCM)
+        if let touch = drawingTouch { touchesCancelled([touch], with: nil) }
+        holdTouch = nil
+        sealJob = nil
+        if let demo {
+            demo.restore(engine: engine)
+            self.demo = nil
+            engine.cancel()
+        }
+        let size = simulationSize(widthCM: widthCM, heightCM: heightCM, maxSide: Double(renderer.maxTextureSide))
         // An iPad shows 132 points to the inch: at life size a centimetre is this many pixels.
         let screenPxPerCM = 132.0 * Double(UIScreen.main.nativeScale) / 2.54
         renderer.resize(width: size.width, height: size.height, detail: Float(screenPxPerCM / size.pxPerCM))
@@ -450,6 +466,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     func setPlacingCopybook(_ on: Bool) {
         guard placing != on else { return }
         if on, let touch = drawingTouch { touchesCancelled([touch], with: nil) }
+        if !on, holdTouch != nil { commitCopybook() }
         placing = on
         holdTouch = nil
         turning?.isEnabled = on
@@ -514,8 +531,11 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         c.rotation = rotation
         c = c.clamped()
         renderer.copybook = c
-        controller?.onCopybook?(c)
         wake()
+    }
+
+    private func commitCopybook() {
+        if let c = renderer?.copybook { controller?.onCopybook?(c) }
     }
 
     /// Within three degrees of a quarter turn, a turn by hand settles on it.
@@ -553,17 +573,25 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     }
 
     @objc private func handleTurn(_ g: UIRotationGestureRecognizer) {
-        guard isPlacing, g.state == .changed else { return }
-        let point = g.location(in: self), angle = Double(g.rotation)
-        g.rotation = 0
-        place { center, _, rotation in
-            let dx = center.x - point.x, dy = center.y - point.y
-            center = CGPoint(x: point.x + dx * cos(angle) - dy * sin(angle), y: point.y + dx * sin(angle) + dy * cos(angle))
-            rotation += angle
+        guard isPlacing else { return }
+        switch g.state {
+        case .changed:
+            let point = g.location(in: self), angle = Double(g.rotation)
+            g.rotation = 0
+            place { center, _, rotation in
+                let dx = center.x - point.x, dy = center.y - point.y
+                center = CGPoint(x: point.x + dx * cos(angle) - dy * sin(angle), y: point.y + dx * sin(angle) + dy * cos(angle))
+                rotation += angle
+            }
+        case .ended, .cancelled:
+            commitCopybook()
+        default:
+            break
         }
     }
 
     func undo() {
+        guard player == nil, drawingTouch == nil, sealJob == nil, !isPlacing else { return }
         if let tag = renderer?.undo(now: CACurrentMediaTime()) { recorder.undid(tag) }
         snow?.inkChanged()
         syncController()
@@ -571,6 +599,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     }
 
     func redo() {
+        guard player == nil, drawingTouch == nil, sealJob == nil, !isPlacing else { return }
         if let tag = renderer?.redo(now: CACurrentMediaTime()) { recorder.redid(tag) }
         snow?.inkChanged()
         syncController()
@@ -583,6 +612,12 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     func clearSheet() {
         guard player == nil else { return }
+        if let touch = drawingTouch { touchesCancelled([touch], with: nil) }
+        if let demo {
+            demo.restore(engine: engine)
+            self.demo = nil
+            engine.cancel()
+        }
         renderer?.beginUndoStep(wholeSheet: true, tag: recorder.clear())
         renderer?.clear()
         snow?.inkChanged()
@@ -609,6 +644,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     func setRubber(_ rubber: Rubber?) {
         guard self.rubber != rubber else { return }
+        if let touch = drawingTouch { touchesCancelled([touch], with: nil) }
         self.rubber = rubber
         cursor.isHidden = true
         renderer?.hover = .zero
@@ -618,6 +654,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     // MARK: Seals
 
     func setSeal(_ hand: SealHand?) {
+        if let touch = drawingTouch { touchesCancelled([touch], with: nil) }
         sealHand = hand
         sealJob = nil
         sealHaptics.end(printed: false, at: .zero)
@@ -812,7 +849,13 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard let model = sealModel else { return }
+        if window == nil {
+            if let touch = drawingTouch {
+                touchesCancelled([touch], with: nil)
+            }
+            DeskMotion.shared.writing = false
+        }
+        guard sealModel != nil else { return }
         if let window {
             window.addSubview(sealHolder)
             flyStone(dt: 0)
@@ -982,16 +1025,26 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         let canRedo = renderer?.canRedo ?? false
         let isZoomed = abs(zoom - 1) > 0.01 || pan != .zero
         let canReplay = player == nil && recorder.isReplayable
+        let activeTouch = drawingTouch != nil
         if controller.canUndo != canUndo { controller.canUndo = canUndo }
         if controller.canRedo != canRedo { controller.canRedo = canRedo }
         if controller.isZoomed != isZoomed { controller.isZoomed = isZoomed }
         if controller.canReplay != canReplay { controller.canReplay = canReplay }
+        if controller.hasDrawingTouch != activeTouch { controller.hasDrawingTouch = activeTouch }
     }
 
     // MARK: Playback
 
     func play(_ recording: InkRecording) {
         guard let renderer, renderer.width > 0 else { return }
+        if let touch = drawingTouch { touchesCancelled([touch], with: nil) }
+        holdTouch = nil
+        sealJob = nil
+        if let demo {
+            demo.restore(engine: engine)
+            self.demo = nil
+        }
+        engine.cancel()
         renderer.clear()
         player = InkPlayer(recording: recording)
         playbackPaused = false
@@ -1028,6 +1081,10 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     /// Writes the reference strokes on a fresh sheet.
     func runDemo() {
         guard let renderer, renderer.width > 0 else { return }
+        if let touch = drawingTouch { touchesCancelled([touch], with: nil) }
+        demo?.restore(engine: engine)
+        demo = nil
+        engine.cancel()
         renderer.clear()
         demo = DemoPlayer(strokes: ProcessInfo.processInfo.arguments.contains("-demoDry") ? DemoStroke.drySuite : DemoStroke.suite, renderer: renderer, sheetSize: SIMD2(Float(renderer.width), Float(renderer.height)))
         wake()
@@ -1108,13 +1165,13 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     }
 
     @objc private func handleUndoTap() {
-        guard player == nil, !placing, renderer?.canUndo == true else { return }
+        guard player == nil, drawingTouch == nil, sealJob == nil, !isPlacing, renderer?.canUndo == true else { return }
         undo()
         controller?.onStrokeEnd?()
     }
 
     @objc private func handleRedoTap() {
-        guard player == nil, !placing, renderer?.canRedo == true else { return }
+        guard player == nil, drawingTouch == nil, sealJob == nil, !isPlacing, renderer?.canRedo == true else { return }
         redo()
         controller?.onStrokeEnd?()
     }
@@ -1123,12 +1180,18 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         let point = g.location(in: self)
         if isPlacing {
             // The copybook grows and shrinks about the fingers; the sheet stays put.
-            guard g.state == .changed else { return }
-            let k = g.scale
-            g.scale = 1
-            place { center, width, _ in
-                center = CGPoint(x: point.x + (center.x - point.x) * k, y: point.y + (center.y - point.y) * k)
-                width *= k
+            switch g.state {
+            case .changed:
+                let k = g.scale
+                g.scale = 1
+                place { center, width, _ in
+                    center = CGPoint(x: point.x + (center.x - point.x) * k, y: point.y + (center.y - point.y) * k)
+                    width *= k
+                }
+            case .ended, .cancelled:
+                commitCopybook()
+            default:
+                break
             }
             return
         }
@@ -1158,12 +1221,18 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     @objc private func handleSlide(_ g: UIPanGestureRecognizer) {
         if isPlacing {
-            guard g.state == .changed else { return }
-            let d = g.translation(in: self)
-            g.setTranslation(.zero, in: self)
-            place { center, _, _ in
-                center.x += d.x
-                center.y += d.y
+            switch g.state {
+            case .changed:
+                let d = g.translation(in: self)
+                g.setTranslation(.zero, in: self)
+                place { center, _, _ in
+                    center.x += d.x
+                    center.y += d.y
+                }
+            case .ended, .cancelled:
+                commitCopybook()
+            default:
+                break
             }
             return
         }
@@ -1277,6 +1346,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         }
         renderer.beginStroke()
         engine.begin(first, seed: seed)
+        lastStrokeSample = first
         wake(full: false)
     }
 
@@ -1307,6 +1377,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             let s = sample(t)
             engine.move(s)
             if strokeHasSnapshot { recorder.add(s) }
+            lastStrokeSample = s
         }
         // Ran dry partway through and still writing.
         if engine.brush.load <= 0.003 {
@@ -1356,7 +1427,10 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let touch = holdTouch, touches.contains(touch) { holdTouch = nil }
+        if let touch = holdTouch, touches.contains(touch) {
+            holdTouch = nil
+            commitCopybook()
+        }
         if let job = sealJob, touches.contains(job.touch) {
             endSeal()
             return
@@ -1375,12 +1449,20 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         }
         flushPendingDry()
         let last = sample(touch)
-        engine.move(last)
-        engine.end()
-        if strokeHasSnapshot {
-            recorder.add(last)
-            recorder.finish()
+        let isDuplicate = if let prev = lastStrokeSample {
+            abs(last.time - prev.time) <= 1e-5
+                && simd_length_squared(last.position - prev.position) <= 1e-6
+                && abs(last.force - prev.force) <= 1e-4
+        } else {
+            false
         }
+        if !isDuplicate {
+            engine.move(last)
+            if strokeHasSnapshot { recorder.add(last) }
+        }
+        engine.end()
+        if strokeHasSnapshot { recorder.finish() }
+        lastStrokeSample = nil
         drawingTouch = nil
         syncController()
         if strokeHasSnapshot { controller?.onStrokeEnd?() }
@@ -1388,7 +1470,10 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if let touch = holdTouch, touches.contains(touch) { holdTouch = nil }
+        if let touch = holdTouch, touches.contains(touch) {
+            holdTouch = nil
+            commitCopybook()
+        }
         if let job = sealJob, touches.contains(job.touch) {
             sealJob = nil
             placeSeal()
@@ -1409,6 +1494,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         dropPendingDry()
         engine.cancel()
         recorder.abandon()
+        lastStrokeSample = nil
         drawingTouch = nil
         if strokeHasSnapshot { renderer?.abandonStep(now: CACurrentMediaTime()) }
         snow?.inkChanged()
@@ -1416,7 +1502,86 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         wake()
     }
 
-    // MARK: Rendering
+    private func coalesceScissors(from boxes: [PaperRenderer.Box], rect: SIMD4<Float>,
+                                  simW: Int, simH: Int, dw: Int, dh: Int) -> [MTLScissorRect] {
+        guard !boxes.isEmpty, dw > 0, dh > 0, simW > 0, simH > 0 else { return [] }
+        let sx = rect.z / Float(simW), sy = rect.w / Float(simH)
+        var rawRects: [(x0: Int, y0: Int, x1: Int, y1: Int)] = []
+        rawRects.reserveCapacity(boxes.count)
+        for b in boxes {
+            let x0 = max(0, Int((rect.x + Float(b.x0) * sx).rounded(.down)) - 2)
+            let y0 = max(0, Int((rect.y + Float(b.y0) * sy).rounded(.down)) - 2)
+            let x1 = min(dw, Int((rect.x + Float(b.x1) * sx).rounded(.up)) + 2)
+            let y1 = min(dh, Int((rect.y + Float(b.y1) * sy).rounded(.up)) + 2)
+            if x1 > x0, y1 > y0 { rawRects.append((x0, y0, x1, y1)) }
+        }
+        guard !rawRects.isEmpty else { return [] }
+        if rawRects.count == 1 {
+            let r = rawRects[0]
+            return [MTLScissorRect(x: r.x0, y: r.y0, width: r.x1 - r.x0, height: r.y1 - r.y0)]
+        }
+
+        let cell = 32
+        let cols = (dw + cell - 1) / cell
+        let rows = (dh + cell - 1) / cell
+        let total = cols * rows
+        if scissorGrid.count < total {
+            scissorGrid = [UInt8](repeating: 0, count: total)
+        }
+        var minTX = cols, maxTX = -1, minTY = rows, maxTY = -1
+        for r in rawRects {
+            let tx0 = r.x0 / cell, ty0 = r.y0 / cell
+            let tx1 = (r.x1 - 1) / cell, ty1 = (r.y1 - 1) / cell
+            if tx0 < minTX { minTX = tx0 }
+            if tx1 > maxTX { maxTX = tx1 }
+            if ty0 < minTY { minTY = ty0 }
+            if ty1 > maxTY { maxTY = ty1 }
+            for ty in ty0...ty1 {
+                let rowBase = ty * cols
+                for tx in tx0...tx1 {
+                    scissorGrid[rowBase + tx] = 1
+                }
+            }
+        }
+        guard maxTX >= minTX, maxTY >= minTY else { return [] }
+
+        var out: [MTLScissorRect] = []
+        for ty in minTY...maxTY {
+            var tx = minTX
+            while tx <= maxTX {
+                guard scissorGrid[ty * cols + tx] != 0 else {
+                    tx += 1
+                    continue
+                }
+                var xEnd = tx + 1
+                while xEnd <= maxTX, scissorGrid[ty * cols + xEnd] != 0 {
+                    xEnd += 1
+                }
+                var yEnd = ty + 1
+                while yEnd <= maxTY {
+                    let nextBase = yEnd * cols
+                    var matches = true
+                    for c in tx..<xEnd where scissorGrid[nextBase + c] == 0 {
+                        matches = false
+                        break
+                    }
+                    if !matches { break }
+                    yEnd += 1
+                }
+                for r in ty..<yEnd {
+                    let rowBase = r * cols
+                    for c in tx..<xEnd {
+                        scissorGrid[rowBase + c] = 0
+                    }
+                }
+                let px0 = tx * cell, py0 = ty * cell
+                let px1 = min(dw, xEnd * cell), py1 = min(dh, yEnd * cell)
+                out.append(MTLScissorRect(x: px0, y: py0, width: px1 - px0, height: py1 - py0))
+                tx = xEnd
+            }
+        }
+        return out
+    }
 
     /// `full` when anything but the brush changed the picture: the whole view is drawn again,
     /// not just where the ink is moving.
@@ -1471,7 +1636,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         if let player {
             if !playbackPaused, !player.isFinished || player.clock < player.duration {
                 // The player ticks the engine itself, on its own clock.
-                let result = player.advance(dt: dt * playbackSpeed, engine: engine, renderer: renderer, now: now)
+                let result = player.advance(dt: dt * playbackSpeed, engine: engine, renderer: renderer, into: cb, now: now)
                 rubbedBoxes += result.rubbed
                 if result.cleared { needsFull = true }
                 lastActivity = now
@@ -1490,7 +1655,11 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             renderer.encodeStamps(contact: pending.contact, seep: pending.seep, bounds: bounds, into: cb, now: now)
             return bounds
         }
-        if !Perf.noSim { renderer.encodeSimulation(into: cb, dt: dt, now: now) }
+        var simRetired: [PaperRenderer.Box] = []
+        if !Perf.noSim, !(player != nil && playbackPaused) {
+            renderer.encodeSimulation(into: cb, dt: dt, now: now)
+            simRetired = renderer.retiredRects
+        }
         if let fallen = self.snow, !fallen.isLive { self.snow = nil }
         let snow = player == nil ? self.snow : nil
 
@@ -1519,7 +1688,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             if let b = stampBounds {
                 boxes.append((Int(b.min.x) - 24, Int(b.min.y) - 24, Int(b.max.x) + 24, Int(b.max.y) + 24))
             }
-            boxes += renderer.retiredRects
+            boxes += simRetired
             boxes += rubbedBoxes
             // Drying is slow to the eye: 15 to 20 times a second is plenty.
             if frameCount % (preferredFramesPerSecond > 60 ? 6 : 2) == 0, !Perf.noDamp { boxes += renderer.wetRects }
@@ -1536,7 +1705,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             // Where the ink changed, the snow looks again at what it lies on. Wet ink creeps,
             // slowly: a few looks a second do.
             if let b = stampBounds { snow.inkChanged((Int(b.min.x) - 24, Int(b.min.y) - 24, Int(b.max.x) + 24, Int(b.max.y) + 24)) }
-            for box in rubbedBoxes + renderer.retiredRects { snow.inkChanged(box) }
+            for box in rubbedBoxes + simRetired { snow.inkChanged(box) }
             if frameCount % 20 == 0 { for box in renderer.wetRects { snow.inkChanged(box) } }
             let r = sheetRect
             let kx = CGFloat(renderer.width) / max(r.width, 1), ky = CGFloat(renderer.height) / max(r.height, 1)
@@ -1546,12 +1715,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
                          renderer: renderer, into: cb)
         }
         rubbedBoxes.removeAll(keepingCapacity: true)
-        let sx = rect.z / Float(renderer.width), sy = rect.w / Float(renderer.height)
-        let scissors: [MTLScissorRect] = boxes.compactMap { b in
-            let x0 = max(0, Int((rect.x + Float(b.x0) * sx).rounded(.down)) - 2), y0 = max(0, Int((rect.y + Float(b.y0) * sy).rounded(.down)) - 2)
-            let x1 = min(dw, Int((rect.x + Float(b.x1) * sx).rounded(.up)) + 2), y1 = min(dh, Int((rect.y + Float(b.y1) * sy).rounded(.up)) + 2)
-            return x1 > x0 && y1 > y0 ? MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
-        }
+        let scissors = coalesceScissors(from: boxes, rect: rect, simW: renderer.width, simH: renderer.height, dw: dw, dh: dh)
         // Nothing on screen changed: the simulation still moves on, but there is no picture to
         // draw or present, and what is on screen stays.
         let repainted = needsFull || !scissors.isEmpty

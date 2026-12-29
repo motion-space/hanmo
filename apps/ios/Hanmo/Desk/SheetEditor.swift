@@ -134,10 +134,16 @@ struct SheetEditor: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(SheetPreset.builtIn) { preset in
-                        PresetCard(preset: preset, selected: preset.spec == spec) { spec = preset.spec }
+                        PresetCard(preset: preset, selected: preset.spec == spec) {
+                            spec = preset.spec
+                            if ratio != nil { ratio = preset.spec.widthCM / preset.spec.heightCM }
+                        }
                     }
                     ForEach(store.presets) { preset in
-                        PresetCard(preset: preset, selected: preset.spec == spec) { spec = preset.spec }
+                        PresetCard(preset: preset, selected: preset.spec == spec) {
+                            spec = preset.spec
+                            if ratio != nil { ratio = preset.spec.widthCM / preset.spec.heightCM }
+                        }
                             .contextMenu {
                                 Button {
                                     renamed = preset.name
@@ -795,9 +801,11 @@ struct ChangeSheetView: View {
     let current: SheetSpec
     /// The sheet as chosen; `resized` says a new blank sheet is to be laid.
     let onDone: (_ spec: SheetSpec, _ resized: Bool) -> Void
+    @EnvironmentObject private var pro: ProStore
     @Environment(\.dismiss) private var dismiss
     @State private var spec: SheetSpec
     @State private var confirming = false
+    @State private var paywall = false
 
     init(current: SheetSpec, onDone: @escaping (SheetSpec, Bool) -> Void) {
         self.current = current
@@ -827,6 +835,10 @@ struct ChangeSheetView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(resized ? "换新纸" : "完成") {
+                            if spec.decor?.needsPro == true, !pro.isPro {
+                                paywall = true
+                                return
+                            }
                             if resized { confirming = true } else { onDone(spec, false) }
                         }
                         .fontWeight(.semibold)
@@ -836,6 +848,7 @@ struct ChangeSheetView: View {
                     Button("换新纸", role: .destructive) { onDone(spec, true) }
                     Button("取消", role: .cancel) {}
                 }
+                .sheet(isPresented: $paywall) { PaywallView(reason: .decor) }
         }
     }
 }

@@ -36,7 +36,10 @@ export class DeskSession {
   readonly brushState = new BrushState();
   private state: SessionState;
   private listeners = new Set<() => void>();
-  private timer: number;
+  private loadTimer = 0;
+  private lastLoadSync = 0;
+  private pendingWrites = new Map<string, unknown>();
+  private writeTimer = 0;
 
   constructor() {
     this.state = {
@@ -59,13 +62,51 @@ export class DeskSession {
     b.poolPigment = inkPigment(this.state.ink);
     b.pigment = [...b.poolPigment];
     b.metal = b.poolMetal = inkMetal(this.state.ink);
-    this.timer = window.setInterval(() => {
-      if (Math.abs(b.load - this.state.load) > 0.004) this.set({ load: b.load });
-    }, 120);
+    // Event-driven load meter updates: zero timer wakeups while idle.
+    b.onChange = () => this.syncLoad();
+  }
+
+  private syncLoad() {
+    const b = this.brushState;
+    const diff = Math.abs(b.load - this.state.load);
+    if (diff <= 0.004 && !(b.load === 0 && this.state.load !== 0)) return;
+    const t = performance.now();
+    if (t - this.lastLoadSync >= 90 || b.load === 0 || b.load >= 0.999) {
+      if (this.loadTimer) {
+        clearTimeout(this.loadTimer);
+        this.loadTimer = 0;
+      }
+      this.lastLoadSync = t;
+      this.set({ load: b.load });
+    } else if (!this.loadTimer) {
+      this.loadTimer = window.setTimeout(() => {
+        this.loadTimer = 0;
+        this.lastLoadSync = performance.now();
+        if (Math.abs(b.load - this.state.load) > 0.001) this.set({ load: b.load });
+      }, 90);
+    }
+  }
+
+  private scheduleWrite(key: string, value: unknown) {
+    this.pendingWrites.set(key, value);
+    if (!this.writeTimer) {
+      this.writeTimer = window.setTimeout(() => this.flushWrites(), 180);
+    }
+  }
+
+  private flushWrites() {
+    if (this.writeTimer) {
+      clearTimeout(this.writeTimer);
+      this.writeTimer = 0;
+    }
+    for (const [k, v] of this.pendingWrites) write(k, v);
+    this.pendingWrites.clear();
   }
 
   dispose() {
-    clearInterval(this.timer);
+    this.brushState.onChange = null;
+    if (this.loadTimer) clearTimeout(this.loadTimer);
+    this.flushWrites();
   }
 
   subscribe = (l: () => void) => {
@@ -83,32 +124,32 @@ export class DeskSession {
     // A brush taken fresh from the rest is dry.
     if (brush.id !== this.state.brush.id) this.brushState.load = 0;
     this.brushState.kind = brush;
-    write('brush', brush.id);
+    this.scheduleWrite('brush', brush.id);
     this.set({ brush, load: this.brushState.load });
   }
 
   setBrushScale(v: number) {
     this.brushState.scale = v;
-    write('brushScale', v);
+    this.scheduleWrite('brushScale', v);
     this.set({ brushScale: v });
   }
 
   setInk(ink: InkSettings) {
     this.brushState.poolPigment = inkPigment(ink);
     this.brushState.poolMetal = inkMetal(ink);
-    write('ink', ink);
+    this.scheduleWrite('ink', ink);
     this.set({ ink });
   }
 
   setPressure(v: number) {
     this.brushState.sensitivity = v;
-    write('pressure', v);
+    this.scheduleWrite('pressure', v);
     this.set({ pressure: v });
   }
 
   setStabilizer(v: number) {
     this.brushState.stabilizer = v;
-    write('stabilizer', v);
+    this.scheduleWrite('stabilizer', v);
     this.set({ stabilizer: v });
   }
 
@@ -117,12 +158,12 @@ export class DeskSession {
   }
 
   setEraserMode(v: EraserMode) {
-    write('eraserMode', v);
+    this.scheduleWrite('eraserMode', v);
     this.set({ eraserMode: v });
   }
 
   setEraserSize(v: number) {
-    write('eraserSize', v);
+    this.scheduleWrite('eraserSize', v);
     this.set({ eraserSize: v });
   }
 

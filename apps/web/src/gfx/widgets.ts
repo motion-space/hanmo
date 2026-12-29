@@ -609,7 +609,7 @@ export function textField(ui: UI, key: string, o: FieldOpts) {
   const auto = ui.state(`${key}.auto`, () => ({ done: false }));
   if (o.autofocus && !auto.done && !ui.measuring) {
     auto.done = true;
-    queueMicrotask(() => ui.focusField(state));
+    ui.focusField(state);
   }
   if (o.boxed) {
     const ink = panelInk(o.look);
@@ -647,7 +647,16 @@ export function textField(ui: UI, key: string, o: FieldOpts) {
     ui.rect(`${key}.caret`, { x: tx + cx, y: ty + 1, w: 2, h: m.ascent + m.descent - 2 }, 1, { fill: BLUE });
   }
   ui.popClip();
-  ui.region({ id: key, ...rect, cursor: 'text', onClick: () => ui.focusField(state) });
+  ui.region({
+    id: key,
+    ...rect,
+    cursor: 'text',
+    onDown: () => {
+      ui.focusField(state);
+      return true;
+    },
+    onClick: () => ui.focusField(state),
+  });
   return h;
 }
 

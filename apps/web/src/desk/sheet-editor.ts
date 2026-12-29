@@ -407,7 +407,15 @@ function presetGrid(ui: UI, key: string, x: number, y: number, w: number, o: She
       ui.rect(`${kk}.bg`, card, 12, { fill: alpha(ACCENT, 0.04 + 0.05 * hov), stroke: alpha(ACCENT, 0.45), strokeWidth: 1.5 });
       ui.icon(`${kk}.ic`, 'plus', 18, cx + cardW / 2, cy + cardH / 2 - 12, ACCENT);
       ui.text(`${kk}.tx`, '存为常用', SANS(13, 500), cx + cardW / 2, cy + cardH / 2 + 4, ACCENT, { align: 'center' });
-      ui.region({ id: kk, ...card, cursor: 'pointer', onClick: () => (st.naming = '') });
+      ui.region({
+        id: kk,
+        ...card,
+        cursor: 'pointer',
+        onClick: () => {
+          st.naming = '';
+          ui.primeFocus(`${key}.naming.f`, '');
+        },
+      });
       return;
     }
     const kk = `${key}.preset.${p.id}`;
@@ -502,6 +510,7 @@ function presetDialogs(ui: UI, key: string, o: SheetEditorOpts, st: EditorState,
       cy += menuItem(ui, `${key}.menu.rename`, x, cy, w, '重命名', look, () => {
         st.menu = null;
         st.renaming = { id: m.id, name: m.name };
+        ui.primeFocus(`${key}.renaming.f`, m.name);
       }, { icon: 'rename' });
       cy += menuItem(ui, `${key}.menu.delete`, x, cy, w, '删除', look, () => {
         st.menu = null;

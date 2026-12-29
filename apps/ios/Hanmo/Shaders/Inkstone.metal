@@ -284,10 +284,11 @@ kernel void ink_project_dye_cs(texture2d<float, access::read> velIn [[texture(0)
         float rad = length(uv * 2.0f - 1.0f);
         float4 was = dyeIn.sample(s, uv - v * dt, level(0.0f));
         float streak = was.r;
-        float2 from = (was.gb - v * dt) / (1.0f + length(v) * dt * 0.85f);
+        float fade = 1.0f - mix(0.35f, 0.12f, u.metal.x) * dt;
+        float2 from = ((was.gb - v * dt) / (1.0f + length(v) * dt * 0.85f)) * fade;
         float fl = length(from);
         if (fl > 1.25f) from *= 1.25f / fl;
-        streak *= 1.0f - mix(0.35f, 0.12f, u.metal.x) * dt;
+        streak *= fade;
         float speed = length(u.brush.zw);
         float2 center = u.prevPool.z > 0.5f ? closestOnSegment(uv, u.prevPool.xy, u.brush.xy) : u.brush.xy;
         float fall = brushFalloff(uv, center, stirReach(u) * 0.55f) * u.brushB.x;
@@ -317,10 +318,11 @@ kernel void ink_dye_only_cs(texture2d<float, access::sample> dyeIn [[texture(0)]
     float2 v = vel.read(gid).xy;
     float4 was = dyeIn.sample(s, uv - v * dt, level(0.0f));
     float streak = was.r;
-    float2 from = (was.gb - v * dt) / (1.0f + length(v) * dt * 0.85f);
+    float fade = 1.0f - mix(0.35f, 0.12f, u.metal.x) * dt;
+    float2 from = ((was.gb - v * dt) / (1.0f + length(v) * dt * 0.85f)) * fade;
     float fl = length(from);
     if (fl > 1.25f) from *= 1.25f / fl;
-    streak *= 1.0f - mix(0.35f, 0.12f, u.metal.x) * dt;
+    streak *= fade;
     float speed = length(u.brush.zw);
     float2 center = u.prevPool.z > 0.5f ? closestOnSegment(uv, u.prevPool.xy, u.brush.xy) : u.brush.xy;
     float fall = brushFalloff(uv, center, stirReach(u) * 0.55f) * u.brushB.x;

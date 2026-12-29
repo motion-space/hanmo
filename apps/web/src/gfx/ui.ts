@@ -95,6 +95,7 @@ export class UI {
   private input: HTMLInputElement;
   private field: TextFieldState | null = null;
   private caretT = 0;
+  private caretTimer = 0;
   /** Asks the app for a frame. */
   onInvalidate: () => void = () => {};
 
@@ -108,7 +109,7 @@ export class UI {
     const sync = () => {
       if (!this.field) return;
       this.field.onChange(this.input.value);
-      this.caretT = this.t;
+      this.caretT = performance.now() / 1000;
       this.onInvalidate();
     };
     this.input.addEventListener('input', sync);
@@ -122,11 +123,13 @@ export class UI {
       }
       // Selection moves need a redraw.
       setTimeout(() => {
-        this.caretT = this.t;
+        this.caretT = performance.now() / 1000;
         this.onInvalidate();
       });
     });
     this.input.addEventListener('blur', () => {
+      clearTimeout(this.caretTimer);
+      this.caretTimer = 0;
       if (this.focus) {
         this.focus = null;
         this.field = null;
@@ -162,12 +165,22 @@ export class UI {
   end() {
     for (const k of this.springs.keys()) if (!this.seenSprings.has(k)) this.springs.delete(k);
     this.lastRegions = this.regions;
-    // Keep the text field's stand-in where the field is.
+    // Keep the text field's stand-in where the field is, and wake only at 1.9 Hz caret toggles
+    // instead of spinning 120 FPS while idle.
+    clearTimeout(this.caretTimer);
+    this.caretTimer = 0;
     if (this.field && this.focus) {
       const r = this.field.rect;
       Object.assign(this.input.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
-      // The caret blinks.
-      this.wantsFrame = true;
+      if (!this.wantsFrame) {
+        const nowS = performance.now() / 1000;
+        const phase = Math.max(0, (nowS - this.caretT) * 1.9);
+        const waitMs = Math.max(16, Math.ceil(((Math.floor(phase) + 1 - phase) / 1.9) * 1000) + 4);
+        this.caretTimer = window.setTimeout(() => {
+          this.caretTimer = 0;
+          if (this.focus && this.field) this.onInvalidate();
+        }, waitMs);
+      }
     }
   }
 
@@ -414,17 +427,30 @@ export class UI {
 
   // MARK: Text fields
 
+  /** Synchronously focuses the input inside a user gesture (for iOS Safari keyboard activation) before a dialog mounts. */
+  primeFocus(id: string, value: string) {
+    this.focus = id;
+    this.input.value = value;
+    this.input.focus({ preventScroll: true });
+    const n = value.length;
+    this.input.setSelectionRange(n, n);
+    this.caretT = performance.now() / 1000;
+  }
+
   /** Shows the field as focused and routes typing into it. */
   focusField(f: TextFieldState) {
+    const alreadyFocused = this.focus === f.id && document.activeElement === this.input;
     this.focus = f.id;
     this.field = f;
     const r = f.rect;
     Object.assign(this.input.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
-    this.input.value = f.value;
-    this.input.focus({ preventScroll: true });
-    const n = f.value.length;
-    this.input.setSelectionRange(n, n);
-    this.caretT = this.t;
+    if (!alreadyFocused) {
+      this.input.value = f.value;
+      this.input.focus({ preventScroll: true });
+      const n = f.value.length;
+      this.input.setSelectionRange(n, n);
+      this.caretT = performance.now() / 1000;
+    }
     this.onInvalidate();
   }
 
@@ -436,6 +462,8 @@ export class UI {
   }
 
   blur() {
+    clearTimeout(this.caretTimer);
+    this.caretTimer = 0;
     if (!this.focus) return;
     this.focus = null;
     this.field = null;
@@ -448,7 +476,7 @@ export class UI {
   }
 
   get caretOn() {
-    return Math.floor((this.t - this.caretT) * 1.9) % 2 === 0;
+    return Math.floor(Math.max(0, performance.now() / 1000 - this.caretT) * 1.9) % 2 === 0;
   }
 
   // MARK: Pointer routing
@@ -581,7 +609,7 @@ export class UI {
     if (cancelled) region?.onCancel?.(p);
     else {
       region?.onUp?.(p);
-      if (!c.moved && region?.onClick) {
+      if (!c.moved && !c.dragging && region?.onClick) {
         const over = this.hit(e.clientX, e.clientY);
         if (over?.id === region.id) region.onClick(p);
       }

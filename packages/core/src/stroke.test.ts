@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BrushState } from './brush';
-import { simulationSize } from './models';
+import { absorbance, clampCopybook, defaultGuide, guideCellAt, guideLayout, simulationSize } from './models';
 import { STAMP_FLOATS, StrokeEngine, type BrushSample } from './stroke';
 
 const sample = (x: number, y: number, time: number, force = 0.4): BrushSample => ({
@@ -187,6 +187,37 @@ describe('BrushState', () => {
     for (let i = 0; i < 50; i++) b.scrape(0.2, 0.5);
     expect(b.load).toBeGreaterThanOrEqual(0.45);
     expect(b.load).toBeLessThan(0.5);
+  });
+
+  it('clamps load to [0, 1] and notifies onChange listeners', () => {
+    const b = new BrushState();
+    let notifications = 0;
+    b.onChange = () => notifications++;
+    b.load = 1.5;
+    expect(b.load).toBe(1);
+    b.load = -0.3;
+    expect(b.load).toBe(0);
+    expect(notifications).toBe(2);
+  });
+});
+
+describe('models numerical guards', () => {
+  it('never produces negative absorbance on wide-gamut Display P3 colours', () => {
+    const a = absorbance({ r: 1.18, g: 1.0, b: 0.4 });
+    expect(a[0]).toBeGreaterThanOrEqual(0);
+    expect(a[1]).toBeGreaterThanOrEqual(0);
+    expect(a[2]).toBeGreaterThan(0);
+  });
+
+  it('guards guideLayout, guideCellAt, clampCopybook, and simulationSize against NaN/zero', () => {
+    const g = { ...defaultGuide(), style: 'mi' as const };
+    expect(guideLayout(g, 0, 34)).toBeNull();
+    expect(guideLayout(g, Number.NaN, 34)).toBeNull();
+    const layout = guideLayout(g, 34, 34)!;
+    expect(guideCellAt(layout, Number.NaN, 0.5)).toBeNull();
+    const cb = clampCopybook({ cx: Number.NaN, cy: Number.POSITIVE_INFINITY, width: -5, aspect: 0, rotation: Number.NaN, opacity: 2 });
+    expect(Number.isFinite(cb.cx) && Number.isFinite(cb.cy) && cb.aspect > 0 && cb.opacity <= 1).toBe(true);
+    expect(simulationSize(Number.NaN, -10)).toEqual({ width: 1320, height: 1320, pxPerCM: 40 });
   });
 });
 

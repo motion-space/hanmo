@@ -98,7 +98,7 @@ const overlaps = (a: IRect, b: IRect, slack = 0) => a.x0 - slack < b.x1 && b.x0 
 
 const n2 = (v: number) => Math.round(v * 100) / 100;
 const rs = (r: Rect) => `${n2(r.x)},${n2(r.y)},${n2(r.w)},${n2(r.h)}`;
-const arr = (a?: ArrayLike<number> | null) => (a ? Array.from(a, n2).join(',') : '-');
+const arr = (a?: readonly number[] | null) => (a ? `${n2(a[0])},${n2(a[1])},${n2(a[2])},${n2(a[3])}` : '-');
 
 export class Compositor {
   readonly gl: GL;
@@ -116,6 +116,8 @@ export class Compositor {
   private texIDs = new WeakMap<WebGLTexture, number>();
   private nextTex = 1;
   private snapshots: { tex: WebGLTexture; w: number; h: number }[] = [];
+  /** Optional hook notified when late web/system fonts finish loading so cached text is redrawn. */
+  onFontLoad: (() => void) | null = null;
   /** For a glance at the cost of the last frame. */
   stats = { rects: 0, area: 0, ops: 0, drawn: 0 };
 
@@ -126,6 +128,13 @@ export class Compositor {
     this.glass = new GlassRenderer(this.gl);
     this.desk = new DeskPainter(this.gl);
     this.sprites = new SpriteCache(this.gl);
+    if (typeof document !== 'undefined' && document.fonts?.addEventListener) {
+      document.fonts.addEventListener('loadingdone', () => {
+        this.sprites.clear();
+        this.full = true;
+        this.onFontLoad?.();
+      });
+    }
   }
 
   /** Sizes the canvas to the window; true when it changed. */
@@ -491,6 +500,7 @@ export class Compositor {
         if (!S) continue;
         drawn++;
         if (p.op.kind === 'glass') {
+          this.painter.flush();
           // The first glass of a group to come up takes the page for all of them.
           if (!taken.has(p.group!)) {
             taken.add(p.group!);
@@ -508,6 +518,7 @@ export class Compositor {
           this.drawOp(p, S);
         }
       }
+      this.painter.flush();
     }
     gl.disable(gl.SCISSOR_TEST);
     this.full = false;
@@ -629,6 +640,7 @@ export class Compositor {
   private scissor(S: IRect) {
     const c = this.cut;
     if (c && c.x0 === S.x0 && c.y0 === S.y0 && c.x1 === S.x1 && c.y1 === S.y1) return;
+    this.painter.flush();
     const gl = this.gl;
     if (!c) gl.enable(gl.SCISSOR_TEST);
     gl.scissor(S.x0, this.viewH - S.y1, S.x1 - S.x0, S.y1 - S.y0);
@@ -647,6 +659,7 @@ export class Compositor {
     const r = op.rect;
     switch (op.kind) {
       case 'desk': {
+        this.painter.flush();
         const t = this.desk.texture(op.name, op.material, op.layout.w, op.layout.h, s);
         this.interrupted();
         this.scissor(S);
@@ -667,7 +680,13 @@ export class Compositor {
         this.scissor(S);
         // Lettering lands on whole device pixels, or it blurs.
         const x = op.style.rotate ? r.x * s : Math.round(r.x * s), y = op.style.rotate ? r.y * s : Math.round(r.y * s);
-        this.painter.drawSprite(op.sprite.tex, x, y, r.w * s, r.h * s, { ...op.style, radius: (op.style.radius ?? 0) * s, blur: (op.style.blur ?? 0) * s });
+        let uv = op.style.uv ?? op.sprite.uv;
+        if (op.style.uv && op.sprite.uv) {
+          const [au0, av0, au1, av1] = op.sprite.uv;
+          const [su0, sv0, su1, sv1] = op.style.uv;
+          uv = [au0 + (au1 - au0) * su0, av0 + (av1 - av0) * sv0, au0 + (au1 - au0) * su1, av0 + (av1 - av0) * sv1];
+        }
+        this.painter.drawSprite(op.sprite.tex, x, y, r.w * s, r.h * s, { ...op.style, uv, radius: (op.style.radius ?? 0) * s, blur: (op.style.blur ?? 0) * s });
         break;
       }
       case 'texture':
@@ -675,10 +694,12 @@ export class Compositor {
         this.painter.drawSprite(op.tex, r.x * s, r.y * s, r.w * s, r.h * s, { ...op.style, radius: (op.style.radius ?? 0) * s });
         break;
       case 'glass':
+        this.painter.flush();
         this.glass.draw(this.glassSpec(op), this.viewW, this.viewH, S);
         this.interrupted();
         break;
       case 'custom':
+        this.painter.flush();
         this.scissor(S);
         op.drawable.draw(S, this.viewW, this.viewH, s);
         this.interrupted();
@@ -689,6 +710,7 @@ export class Compositor {
   /** Copies the screen as it is into a texture (first row at the bottom), for a cross-fade. Each
    *  `slot` keeps its own texture, reused by the next snapshot into that slot. */
   snapshot(slot = 0): { tex: WebGLTexture; id: number } {
+    this.painter.flush();
     const gl = this.gl;
     let s = this.snapshots[slot];
     if (!s || s.w !== this.viewW || s.h !== this.viewH) {

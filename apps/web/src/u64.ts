@@ -23,27 +23,23 @@ export function u64of(decimal: string): U64 {
   return v;
 }
 
-const limbs = (a: U64) => [a.lo & 0xffff, a.lo >>> 16, a.hi & 0xffff, a.hi >>> 16];
-const join = (r: number[]): U64 => ({ hi: (r[3] * 65536 + r[2]) >>> 0, lo: (r[1] * 65536 + r[0]) >>> 0 });
-
 export function add(a: U64, b: U64): U64 {
   const lo = a.lo + b.lo;
   return { hi: (a.hi + b.hi + (lo >= TWO32 ? 1 : 0)) >>> 0, lo: lo >>> 0 };
 }
 
-/** The low 64 bits of the product. */
+/** The low 64 bits of the product (zero-allocation scalar limb arithmetic). */
 export function mul(a: U64, b: U64): U64 {
-  const A = limbs(a), B = limbs(b);
-  const r = [0, 0, 0, 0];
-  for (let i = 0; i < 4; i++) {
-    let carry = 0;
-    for (let j = 0; i + j < 4; j++) {
-      const t = r[i + j] + A[i] * B[j] + carry;
-      r[i + j] = t % 65536;
-      carry = Math.floor(t / 65536);
-    }
-  }
-  return join(r);
+  const a0 = a.lo & 0xffff, a1 = a.lo >>> 16;
+  const b0 = b.lo & 0xffff, b1 = b.lo >>> 16;
+  const p0 = a0 * b0;
+  const r0 = p0 & 0xffff;
+  const t1 = (p0 >>> 16) + a0 * b1 + a1 * b0;
+  const r1 = t1 & 0xffff;
+  const lo = ((r1 << 16) | r0) >>> 0;
+  const carry = Math.floor(t1 / 65536);
+  const hi = (carry + Math.imul(a1, b1) + Math.imul(a.lo, b.hi) + Math.imul(a.hi, b.lo)) >>> 0;
+  return { hi, lo };
 }
 
 export const xor = (a: U64, b: U64): U64 => ({ hi: (a.hi ^ b.hi) >>> 0, lo: (a.lo ^ b.lo) >>> 0 });

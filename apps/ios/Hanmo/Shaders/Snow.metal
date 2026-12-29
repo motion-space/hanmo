@@ -78,12 +78,12 @@ fragment float4 snow_cap_frag(SnowFS in [[stage_in]],
     float2 off = float2(0.9, 1.5) * cell;
     float ms = 0.5 * (mask.sample(smp, uv - off).r + mask.sample(smp, uv - off * 0.55).r);
     float m = 0.25 * (m00 + m10 + m01 + m11);
-    if (m <= 0.001 && ms <= 0.001) return float4(0.0);
-
     float2 g = uv * u.grid.xy;
     // A ragged edge: packed snow does not end in a clean line.
     float edge = m + 0.11 * (snowNoise(g * 0.8) - 0.5) + 0.05 * (snowNoise(g * 2.6) - 0.5);
+    // Compute screen-space derivative before early return so quad lanes stay defined.
     float w = max(fwidth(edge) * 0.8, 0.02);
+    if (m <= 0.001 && ms <= 0.001) return float4(0.0);
     float a = smoothstep(0.5 - w, 0.5 + w, edge);
 
     float2 slope = float2(m10 + m11 - m00 - m01, m01 + m11 - m00 - m10);
@@ -121,12 +121,13 @@ vertex SpeckV snow_speck_vert(uint vid [[vertex_id]], uint iid [[instance_id]],
     Speck s = specks[iid];
     float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;
     float k = u.rect.z / u.grid.z;
-    // Never thinner than the screen can show.
-    float r = max(s.a.z * k, 0.9) + 1.0;
+    // Never thinner than the screen can show; pad sharp flakes so outward 3-lobe tips fit.
+    float r0 = max(s.a.z * k, 0.9);
+    float r = max(r0 + 1.0, r0 * (s.b.x < 0.9 ? 1.15 : 1.0));
     float2 p = u.rect.xy + s.a.xy * k + corner * r;
     SpeckV o;
     o.pos = float4(p.x / u.view.x * 2.0 - 1.0, 1.0 - p.y / u.view.y * 2.0, 0.0, 1.0);
-    o.q = corner * r / (r - 1.0);
+    o.q = corner * r / r0;
     o.alpha = s.a.w * u.view.z;
     o.soft = s.b.x;
     o.seed = s.b.y;
@@ -136,19 +137,24 @@ vertex SpeckV snow_speck_vert(uint vid [[vertex_id]], uint iid [[instance_id]],
 
 fragment float4 snow_speck_frag(SpeckV in [[stage_in]]) {
     float2 q = in.q;
-    float len = length(q);
-    if (len >= 1.0) discard_fragment();
+    float rawLen = length(q);
+    if (rawLen >= 1.15) discard_fragment();
+    float len = rawLen;
     // Not quite round, while it is sharp enough to tell.
-    if (in.soft < 0.9) len *= 1.0 + 0.12 * sin(atan2(q.y, q.x) * 3.0 + in.seed * 6.283) * (1.0 - in.soft);
+    if (in.soft < 0.9 && rawLen > 1e-4) {
+        len *= 1.0 + 0.12 * sin(atan2(q.y, q.x) * 3.0 + in.seed * 6.283) * (1.0 - in.soft);
+    }
+    if (len >= 1.0 && (in.defocus <= 0.0 || rawLen >= 1.0)) discard_fragment();
     float a = (1.0 - smoothstep(1.0 - in.soft, 1.0, len)) * in.alpha;
     // Shaded underneath, so that it shows against white paper too.
     float3 col = mix(float3(1.0), float3(0.76, 0.83, 0.94), saturate(q.y * 0.55 + q.x * 0.25 + 0.2));
     if (in.defocus > 0.0) {
         // Out of focus, close to the lens: no edge and no shading left, only a soft haze of
         // light that thins out from the middle.
-        float haze = (exp(-4.0 * len * len) - 0.0183) / 0.9817;
+        float haze = rawLen < 1.0 ? (exp(-4.0 * rawLen * rawLen) - 0.0183) / 0.9817 : 0.0;
         a = mix(a, haze * in.alpha, in.defocus);
         col = mix(col, float3(0.97, 0.98, 1.0), in.defocus);
     }
+    if (a <= 0.0) discard_fragment();
     return float4(col * a, a);
 }

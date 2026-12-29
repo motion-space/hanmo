@@ -114,7 +114,11 @@ export class ArtworkStore {
     await Promise.all(
       own.map(async (w) => {
         const blob = await this.getBlob(`${w.id}/thumb`);
-        if (blob) this.thumbnails.set(w.id, URL.createObjectURL(blob));
+        if (blob && this.works.some((x) => x.id === w.id)) {
+          const old = this.thumbnails.get(w.id);
+          if (old) URL.revokeObjectURL(old);
+          this.thumbnails.set(w.id, URL.createObjectURL(blob));
+        }
       }),
     );
     this.emit();
@@ -300,7 +304,8 @@ export class ArtworkStore {
         }
         const todo: Artwork[] = [];
         for (const w of this.works) {
-          if (this.pendingInk.has(w.id) || (await host.db.hasBlob(`${w.id}/ink`))) {
+          const hasValidInk = w.inkWidth > 0 && w.inkHeight > 0 && (await host.db.hasBlob(`${w.id}/ink`));
+          if (this.pendingInk.has(w.id) || hasValidInk) {
             if (this.preparing.has(w.id)) this.preparing.delete(w.id);
             continue;
           }
@@ -375,14 +380,19 @@ export class ArtworkStore {
       context,
     );
     if (!result || gone()) return;
-    // The fine layer first: the ink is what says the work is ready.
-    await this.putBlob(`${work.id}/fine`, await compress(result.fine));
-    await this.putBlob(`${work.id}/ink`, await compress(result.ink));
-    // Its size goes on record without touching its dates, so it keeps its place in the library.
+    const fineBlob = await compress(result.fine);
+    const inkBlob = await compress(result.ink);
+    if (gone()) return;
     const current = this.works.find((w) => w.id === work.id);
-    if (current) {
-      current.inkWidth = result.width;
-      current.inkHeight = result.height;
+    if (!current) return;
+    current.inkWidth = result.width;
+    current.inkHeight = result.height;
+    if (host.db.saveWork) {
+      await host.db.saveWork(current, [[`${work.id}/fine`, fineBlob], [`${work.id}/ink`, inkBlob]], []);
+    } else {
+      // The fine layer first: the ink is what says the work is ready.
+      await this.putBlob(`${work.id}/fine`, fineBlob);
+      await this.putBlob(`${work.id}/ink`, inkBlob);
       await this.put('works', current);
     }
   }
@@ -600,6 +610,8 @@ export class ArtworkStore {
    */
   async resetSample(work: Artwork, progress?: (p: number) => void): Promise<Artwork | null> {
     if (!this.isSample(work)) return null;
+    this.preparing.set(work.id, 0);
+    this.emit();
     let found: { slug: string; meta: Artwork } | null = null;
     try {
       const slugs = await host.asset.json<string[]>('samples/index.json');
@@ -610,23 +622,29 @@ export class ArtworkStore {
           break;
         }
       }
-      if (!found) return null;
+      if (!found) {
+        this.preparing.delete(work.id);
+        this.emit();
+        return null;
+      }
       const { slug } = found;
       const [strokes, thumb] = await Promise.all([host.asset.blob(`samples/${slug}/strokes.bin`), host.asset.blob(`samples/${slug}/thumb.jpg`)]);
       await host.db.deleteBlobs(BLOBS.map((k) => `${work.id}/${k}`));
       await this.putBlob(`${work.id}/strokes`, strokes);
       await this.putBlob(`${work.id}/thumb`, thumb);
-      const old = this.thumbnails.get(work.id);
-      if (old) URL.revokeObjectURL(old);
-      this.thumbnails.set(work.id, URL.createObjectURL(thumb));
+      if (this.works.some((w) => w.id === work.id)) {
+        const old = this.thumbnails.get(work.id);
+        if (old) URL.revokeObjectURL(old);
+        this.thumbnails.set(work.id, URL.createObjectURL(thumb));
+      }
     } catch (e) {
       console.warn('Sample not put back', work.title, e);
+      this.preparing.delete(work.id);
+      this.emit();
       return null;
     }
     const fresh: Artwork = { ...structuredClone(found.meta), folderID: work.folderID };
     await this.update(fresh);
-    this.preparing.set(work.id, 0);
-    this.emit();
     try {
       // In a context of its own: the samples' ink may be half written in theirs, on hold meanwhile.
       await this.rebuild(fresh, progress, () => true);
@@ -639,6 +657,7 @@ export class ArtworkStore {
 
   /** A new picture of a work whose ink is as it was (what lies on it changed). */
   async saveThumbnail(work: Artwork, thumbnail: Blob) {
+    if (!this.works.some((w) => w.id === work.id)) return;
     const old = this.thumbnails.get(work.id);
     if (old) URL.revokeObjectURL(old);
     this.thumbnails.set(work.id, URL.createObjectURL(thumbnail));
@@ -681,28 +700,36 @@ export class ArtworkStore {
     const run = prev
       .catch(() => {})
       .then(async () => {
-        if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
-        const puts: [string, Blob][] = [];
-        const deletes: string[] = [];
-        if (thumbnail) puts.push([`${id}/thumb`, thumbnail]);
-        if (recording) puts.push([`${id}/strokes`, await compress(new TextEncoder().encode(encodeRecording(recording)))]);
-        else deletes.push(`${id}/strokes`);
-        puts.push([`${id}/ink`, await compress(ink)]);
-        if (fine) puts.push([`${id}/fine`, await compress(fine)]);
-        else deletes.push(`${id}/fine`);
+        try {
+          if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
+          const puts: [string, Blob][] = [];
+          const deletes: string[] = [];
+          if (thumbnail) puts.push([`${id}/thumb`, thumbnail]);
+          if (recording) puts.push([`${id}/strokes`, await compress(new TextEncoder().encode(encodeRecording(recording)))]);
+          else deletes.push(`${id}/strokes`);
+          puts.push([`${id}/ink`, await compress(ink)]);
+          if (fine) puts.push([`${id}/fine`, await compress(fine)]);
+          else deletes.push(`${id}/fine`);
 
-        if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
-        const record = this.works.find((w) => w.id === id) ?? updated;
-        if (host.db.saveWork) {
-          await host.db.saveWork(record, puts, deletes);
-        } else {
-          for (const [k, b] of puts) await this.putBlob(k, b);
-          if (deletes.length) await host.db.deleteBlobs(deletes);
-          await this.put('works', record);
-        }
-        if (this.pendingInk.get(id)?.seq === seq) {
-          this.pendingInk.delete(id);
-          this.saveChain.delete(id);
+          if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
+          const record = this.works.find((w) => w.id === id) ?? updated;
+          if (host.db.saveWork) {
+            await host.db.saveWork(record, puts, deletes);
+          } else {
+            for (const [k, b] of puts) await this.putBlob(k, b);
+            if (deletes.length) await host.db.deleteBlobs(deletes);
+            await this.put('works', record);
+          }
+          if (this.pendingInk.get(id)?.seq === seq) {
+            this.pendingInk.delete(id);
+          }
+        } finally {
+          if (this.saveChain.get(id) === run) {
+            this.saveChain.delete(id);
+          }
+          if (!this.works.some((w) => w.id === id) && this.pendingInk.get(id)?.seq === seq) {
+            this.pendingInk.delete(id);
+          }
         }
       });
     this.saveChain.set(id, run);

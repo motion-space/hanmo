@@ -71,13 +71,18 @@ if (typeof arrays.flatMap !== 'function') {
 type Ctx = CanvasRenderingContext2D;
 const ctx2d = typeof CanvasRenderingContext2D === 'undefined' ? null : CanvasRenderingContext2D.prototype;
 
-/** `rgb(1 2 3 / 0.5)` as the `rgba(1,2,3,0.5)` every canvas takes. */
+/** `rgb(1 2 3 / 0.5)` as the `rgba(1,2,3,0.5)` every canvas takes (clamping float RGB for Chrome 61). */
 function oldColour(v: unknown): unknown {
   if (typeof v !== 'string') return v;
-  const m = /^rgba?\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*(?:\/\s*([\d.]+)(%?)\s*)?\)$/.exec(v);
+  const m =
+    /^rgba?\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(?:\/\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%?)\s*)?\)$/i.exec(
+      v,
+    );
   if (!m) return v;
-  const a = m[4] === undefined ? 1 : m[5] ? Number(m[4]) / 100 : Number(m[4]);
-  return `rgba(${m[1]},${m[2]},${m[3]},${a})`;
+  const ch = (s: string) => Math.max(0, Math.min(255, Math.round(Number(s))));
+  const rawA = m[4] === undefined ? 1 : m[5] ? Number(m[4]) / 100 : Number(m[4]);
+  const a = Math.max(0, Math.min(1, Number.isFinite(rawA) ? rawA : 1));
+  return `rgba(${ch(m[1])},${ch(m[2])},${ch(m[3])},${a})`;
 }
 
 if (ctx2d) {

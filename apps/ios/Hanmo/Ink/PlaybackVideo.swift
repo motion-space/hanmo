@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreVideo
 import Metal
 import UIKit
 
@@ -51,25 +52,41 @@ final class PlaybackVideo: @unchecked Sendable {
         guard let device = MTLCreateSystemDefaultDevice(), let renderer = PaperRenderer(device: device) else { throw Failure.setup }
 
         // The sheet, as the desk lays it out.
-        let sim = simulationSize(widthCM: artwork.widthCM, heightCM: artwork.heightCM)
-        guard sim.width == recording.width, sim.height == recording.height else { throw Failure.setup }
+        let sim = simulationSize(widthCM: artwork.widthCM, heightCM: artwork.heightCM, maxSide: Double(renderer.maxTextureSide))
+        guard let scaledRecording = recording.scaled(width: sim.width, height: sim.height) else { throw Failure.setup }
         let fit = Double(quality.longSide) / Double(max(sim.width, sim.height))
         // Even sizes, which the encoder wants.
-        let w = Int((Double(sim.width) * fit / 2).rounded()) * 2
-        let h = Int((Double(sim.height) * fit / 2).rounded()) * 2
+        let w = max(2, Int((Double(sim.width) * fit / 2).rounded()) * 2)
+        let h = max(2, Int((Double(sim.height) * fit / 2).rounded()) * 2)
+        let diamond = artwork.couplet?.spec.single == true
         renderer.paper = artwork.paper
         renderer.guide = artwork.guide
-        renderer.resize(width: sim.width, height: sim.height, detail: Float(max(1, fit)))
+        guard renderer.resize(width: sim.width, height: sim.height, detail: Float(max(1, fit))) else { throw Failure.setup }
+        renderer.diamond = diamond
+        if let decor = artwork.printedDecor {
+            let side = min(6144, max(renderer.fineWidth, renderer.fineHeight))
+            let decorImage = DecorPainter.image(decor, widthCM: artwork.widthCM, heightCM: artwork.heightCM,
+                                                layout: artwork.guide.layout(widthCM: artwork.widthCM, heightCM: artwork.heightCM),
+                                                longSide: side, diamond: diamond)
+            renderer.setDecorImage(decorImage)
+        }
 
         let engine = StrokeEngine(brush: BrushState())
         engine.paper = artwork.paper
         engine.pxPerCM = Float(sim.pxPerCM)
         renderer.pxPerCM = Float(sim.pxPerCM)
-        let player = InkPlayer(recording: recording)
+        let player = InkPlayer(recording: scaledRecording)
 
         // Output.
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        var completed = false
+        defer {
+            if !completed {
+                if writer.status == .writing { writer.cancelWriting() }
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: w,
@@ -85,45 +102,61 @@ final class PlaybackVideo: @unchecked Sendable {
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: w,
             kCVPixelBufferHeightKey as String: h,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
         ])
         guard writer.canAdd(input) else { throw Failure.setup }
         writer.add(input)
         guard writer.startWriting() else { throw writer.error ?? Failure.writing }
         writer.startSession(atSourceTime: .zero)
 
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
-        guard let frame = device.makeTexture(descriptor: d) else { throw Failure.setup }
+        var rawCache: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(nil, nil, device, nil, &rawCache) == kCVReturnSuccess,
+              let textureCache = rawCache else { throw Failure.setup }
 
+        let safeSpeed = max(0.01, speed)
         let frameTime = 1.0 / Double(fps)
-        let playFrames = Int((player.duration / speed / frameTime).rounded(.up))
+        let playFrames = Int((player.duration / safeSpeed / frameTime).rounded(.up))
         let total = playFrames + Int(hold / frameTime)
         // Several small steps a frame, as the screen's 120 Hz would take them.
-        let substeps = max(1, Int((120 * frameTime * max(1, speed)).rounded(.up)))
+        let substeps = max(1, Int((120 * frameTime * max(1, safeSpeed)).rounded(.up)))
         var clock: Double = 0
 
         for index in 0..<total {
-            if isCancelled {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: url)
-                return false
-            }
-            for _ in 0..<substeps {
-                let dt = frameTime / Double(substeps)
-                clock += dt
-                // The player commits work of its own (a new stroke layer, the rubber), so each
-                // step gets its own command buffer, committed in order.
-                if !player.isFinished || player.clock < player.duration {
-                    _ = player.advance(dt: dt * speed, engine: engine, renderer: renderer, now: clock)
+            while !input.isReadyForMoreMediaData {
+                if isCancelled { return false }
+                if writer.status == .failed || writer.status == .cancelled {
+                    throw writer.error ?? Failure.writing
                 }
-                guard let step = renderer.queue.makeCommandBuffer() else { throw Failure.writing }
-                let pending = engine.takeStamps()
-                renderer.encodeStamps(contact: pending.contact, seep: pending.seep, bounds: (pending.min, pending.max), into: step, now: clock)
-                renderer.encodeSimulation(into: step, dt: dt, now: clock)
-                step.commit()
+                Thread.sleep(forTimeInterval: 0.002)
             }
-            guard let cb = renderer.queue.makeCommandBuffer() else { throw Failure.writing }
+            if isCancelled { return false }
+
+            guard let pool = adaptor.pixelBufferPool else { throw writer.error ?? Failure.writing }
+            var pixelBuffer: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer) == kCVReturnSuccess,
+                  let buffer = pixelBuffer else { throw Failure.writing }
+            var cvTexture: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, buffer, nil, .bgra8Unorm, w, h, 0, &cvTexture) == kCVReturnSuccess,
+                  let cvTexture,
+                  let frame = CVMetalTextureGetTexture(cvTexture),
+                  let cb = renderer.queue.makeCommandBuffer() else {
+                throw Failure.writing
+            }
+
+            let dt = frameTime / Double(substeps)
+            for _ in 0..<substeps {
+                clock += dt
+                if !player.isFinished || player.clock < player.duration {
+                    _ = player.advance(dt: dt * safeSpeed, engine: engine, renderer: renderer, into: cb, now: clock)
+                }
+                engine.withPendingStamps { pending in
+                    guard !pending.contact.isEmpty || !pending.seep.isEmpty else { return }
+                    renderer.encodeStamps(contact: pending.contact, seep: pending.seep, bounds: (pending.min, pending.max), into: cb, now: clock)
+                }
+                renderer.encodeSimulation(into: cb, dt: dt, now: clock)
+            }
+
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = frame
             pass.colorAttachments[0].loadAction = .clear
@@ -131,24 +164,20 @@ final class PlaybackVideo: @unchecked Sendable {
             renderer.encodeComposite(into: cb, pass: pass, rect: SIMD4(0, 0, Float(w), Float(h)), shadow: false)
             cb.commit()
             cb.waitUntilCompleted()
+            guard cb.status == .completed else { throw Failure.writing }
 
             while !input.isReadyForMoreMediaData {
-                if isCancelled { break }
+                if isCancelled { return false }
+                if writer.status == .failed || writer.status == .cancelled {
+                    throw writer.error ?? Failure.writing
+                }
                 Thread.sleep(forTimeInterval: 0.002)
             }
-            guard let pool = adaptor.pixelBufferPool else { throw writer.error ?? Failure.writing }
-            var buffer: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
-            guard let buffer else { throw Failure.writing }
-            CVPixelBufferLockBaseAddress(buffer, [])
-            if let base = CVPixelBufferGetBaseAddress(buffer) {
-                frame.getBytes(base, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                               from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-            }
-            CVPixelBufferUnlockBaseAddress(buffer, [])
+            if isCancelled { return false }
             guard adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(index), timescale: fps)) else {
                 throw writer.error ?? Failure.writing
             }
+            if index % 15 == 0 { CVMetalTextureCacheFlush(textureCache, 0) }
             if index % 5 == 0 { progress(Double(index + 1) / Double(total)) }
         }
 
@@ -156,7 +185,9 @@ final class PlaybackVideo: @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         writer.finishWriting { done.signal() }
         done.wait()
+        if isCancelled { return false }
         guard writer.status == .completed else { throw writer.error ?? Failure.writing }
+        completed = true
         progress(1)
         return true
     }

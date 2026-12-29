@@ -256,12 +256,9 @@ export async function inkPicture(work: Artwork, ink: Uint16Array, fine: ArrayBuf
     renderer.loadInk(ink);
     if (fine) renderer.loadFine(fine);
     const decor = await decorPicture(work.decor, work.widthCM, work.heightCM, work.guide, Math.min(4096, maxSide * 2));
-    if (decor) {
-      renderer.setDecorImage(decor);
-      decor.close();
-    }
-    const img = renderer.image(maxSide, true);
-    if (!img) return null;
+    if (decor) renderer.setDecorImage(decor, true);
+    const img = await renderer.imageLater(maxSide, true);
+    if (!img || gl.isContextLost()) return null;
     const c = document.createElement('canvas');
     c.width = img.width;
     c.height = img.height;

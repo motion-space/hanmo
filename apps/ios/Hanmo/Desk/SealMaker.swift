@@ -30,6 +30,9 @@ struct SealMakerView: View {
 
     private var font: SealFontBox? { fonts[script] }
     private var letters: [Character] { SealCarver.letters(typed, in: script, turning: turning) }
+    private var uncommittedPinyin: Bool {
+        !letters.isEmpty && letters.allSatisfy { $0.isASCII && $0.isLetter }
+    }
     private var missing: [Character] { font.map { SealCarver.missing(letters, in: $0.font) } ?? [] }
     private var order: Order {
         Order(letters: String(letters), white: white, tall: tall, script: script, hasFont: font != nil)
@@ -115,9 +118,8 @@ struct SealMakerView: View {
         .task(id: order) { await carve() }
         .onChange(of: script) { _, _ in fetchFailed = nil }
         .onChange(of: typed) { _, now in
-            // No more than a face takes; what is being composed is left alone until it is set.
-            let kept = now.filter { !$0.isWhitespace && !$0.isNewline }
-            if kept.count > 12 { typed = String(kept.prefix(12)) }
+            // Avoid stripping spaces mid-Pinyin composition; only cap raw input length.
+            if now.count > 32 { typed = String(now.prefix(32)) }
         }
         .onAppear { typing = true }
     }
@@ -183,13 +185,13 @@ struct SealMakerView: View {
     @ViewBuilder
     private var note: some View {
         Group {
-            if !missing.isEmpty {
+            if !missing.isEmpty && !uncommittedPinyin {
                 Text("这种字体里没有「\(String(missing))」，换个字或换种字体")
                     .foregroundStyle(Color(red: 0.73, green: 0.16, blue: 0.11))
-            } else if SealCarver.plain(typed).count > SealCarver.most {
+            } else if SealCarver.plain(typed).count > SealCarver.most && !uncommittedPinyin {
                 Text("一方印最多刻 \(SealCarver.most) 个字，多出来的不刻")
                     .foregroundStyle(.secondary)
-            } else if !letters.isEmpty, String(letters) != SealCarver.plain(typed) {
+            } else if !letters.isEmpty, !uncommittedPinyin, String(letters) != SealCarver.plain(typed) {
                 Text("篆书只有繁体，刻的是「\(String(letters))」；要照原字刻，关掉下面的开关")
                     .foregroundStyle(.secondary)
             } else {

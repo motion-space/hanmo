@@ -155,14 +155,15 @@ static half4 deskTop(float2 pos, half4 color, float2 size, float kind, half4 dar
     // Modern finishes are lit evenly; the old timber tops get the moody corners.
     float mood = kind > 2.5 ? 0.22 : 1.0;
     // Light from a window to the upper left: a broad sheen on the finish, falling away to the corners.
-    float2 uv = pos / size;
+    float2 safeSize = max(size, float2(1.0f));
+    float2 uv = pos / safeSize;
     float band = (uv.x * 0.8 + uv.y * 0.6 - 0.32) / 0.42;
     float lum = dot(c, float3(0.3, 0.5, 0.2));
     c += p.z * exp(-band * band) * (0.035 + 0.5 * lum) * float3(1.0, 0.96, 0.9);
     float2 v = uv - 0.5;
     c *= 1.0 - 0.55 * mood * dot(v, v);
     c *= 1.0 + mood * (0.05 - 0.14 * uv.y);
-    return half4(half3(c), 1.0h) * color.a;
+    return half4(half3(saturate(c)), 1.0h) * color.a;
 }
 
 [[ stitchable ]] half4 deskSurface(float2 pos, half4 color, float2 size, float kind, half4 darkC, half4 lightC, float4 p) {
@@ -179,11 +180,12 @@ static half4 wool(float2 pos, half4 color, float2 size, half4 felt) {
     float3 c = base * (0.84 + 0.13 * fine + 0.22 * fibre + 0.16 * (mottle - 0.5));
     c += base * 0.07 * hairs;
     // A soft, slightly worn edge.
-    float2 e = min(pos, size - pos);
+    float2 safeSize = max(size, float2(1.0f));
+    float2 e = min(pos, safeSize - pos);
     c *= 0.9 + 0.1 * smoothstep(0.0, 14.0, min(e.x, e.y));
-    float2 v = pos / size - 0.5;
+    float2 v = pos / safeSize - 0.5;
     c *= 1.0 - 0.3 * dot(v, v);
-    return half4(half3(c), 1.0h) * color.a;
+    return half4(half3(saturate(c)), 1.0h) * color.a;
 }
 
 [[ stitchable ]] half4 feltWool(float2 pos, half4 color, float2 size, half4 felt) {

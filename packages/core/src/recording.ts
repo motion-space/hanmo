@@ -43,12 +43,25 @@ export interface RecordedErase {
   points: Float32Array;
 }
 
+export interface RecordedSeal {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: number;
+  duration: number;
+  pigment: number[];
+  /** PNG bytes (base64 on disk). */
+  print: Uint8Array;
+}
+
 export interface RecordedOp {
-  kind: 'stroke' | 'erase' | 'clear';
+  kind: 'stroke' | 'erase' | 'clear' | 'seal';
   /** When it began, seconds since 2001. */
   at: number;
   stroke?: RecordedStroke;
   erase?: RecordedErase;
+  seal?: RecordedSeal;
 }
 
 export interface InkRecording {
@@ -74,12 +87,13 @@ function lastTime(data: Float32Array, stride: number) {
 export function opDuration(op: RecordedOp) {
   if (op.kind === 'stroke') return op.stroke ? lastTime(op.stroke.samples, STROKE_STRIDE) : 0;
   if (op.kind === 'erase') return op.erase ? lastTime(op.erase.points, eraseStride(op.erase)) : 0;
+  if (op.kind === 'seal') return op.seal ? Math.max(0, op.seal.duration || 0) : 0;
   return 0;
 }
 
 /** There is something to play, and nothing from before the recording is missing. */
 export function isReplayable(r: InkRecording | null | undefined) {
-  return !!r && r.fromBlank && r.ops.some((o) => o.kind === 'stroke');
+  return !!r && r.fromBlank && r.ops.some((o) => o.kind === 'stroke' || o.kind === 'seal');
 }
 
 /**
@@ -92,8 +106,9 @@ export function scaleRecording(r: InkRecording, width: number, height: number): 
   const kx = width / r.width, ky = height / r.height, kr = (kx + ky) * 0.5;
   const ops = r.ops.map((op): RecordedOp => {
     if (op.stroke) {
-      const samples = op.stroke.samples.slice();
-      for (let o = 0; o < samples.length; o += STROKE_STRIDE) {
+      const n = Math.floor(op.stroke.samples.length / STROKE_STRIDE) * STROKE_STRIDE;
+      const samples = op.stroke.samples.slice(0, n);
+      for (let o = 0; o < n; o += STROKE_STRIDE) {
         samples[o + 1] *= kx;
         samples[o + 2] *= ky;
       }
@@ -101,14 +116,15 @@ export function scaleRecording(r: InkRecording, width: number, height: number): 
     }
     if (op.erase) {
       const e = op.erase, stride = eraseStride(e);
-      const points = e.points.slice();
+      const n = Math.floor(e.points.length / stride) * stride;
+      const points = e.points.slice(0, n);
       if (e.radius > 0) {
-        for (let o = 0; o < points.length; o += stride) {
+        for (let o = 0; o < n; o += stride) {
           points[o + 1] *= kx;
           points[o + 2] *= ky;
         }
       } else {
-        for (let o = 0; o < points.length; o += stride) {
+        for (let o = 0; o < n; o += stride) {
           points[o + 1] = Math.round(points[o + 1] * kx);
           points[o + 2] = Math.round(points[o + 2] * ky);
           points[o + 3] = Math.round(points[o + 3] * kx);
@@ -117,6 +133,10 @@ export function scaleRecording(r: InkRecording, width: number, height: number): 
       }
       return { ...op, erase: { radius: e.radius * kr, points } };
     }
+    if (op.seal) {
+      const s = op.seal;
+      return { ...op, seal: { ...s, x: s.x * kx, y: s.y * ky, width: s.width * kx, height: s.height * ky } };
+    }
     return op;
   });
   return { ...r, width, height, ops };
@@ -124,22 +144,93 @@ export function scaleRecording(r: InkRecording, width: number, height: number): 
 
 // MARK: File
 
-function toBase64(a: Float32Array) {
-  const bytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_DEC = (() => {
+  const t = new Uint8Array(256);
+  t.fill(255);
+  for (let i = 0; i < 64; i++) t[B64_CHARS.charCodeAt(i)] = i;
+  t[45] = 62; // '-'
+  t[95] = 63; // '_'
+  return t;
+})();
+
+const nativeToBase64 = (Uint8Array.prototype as unknown as { toBase64?: () => string }).toBase64;
+const nativeFromBase64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
+const nodeBuffer = (globalThis as unknown as {
+  Buffer?: {
+    from(buf: ArrayBufferLike, byteOffset: number, length: number): { toString(enc: 'base64'): string };
+    from(str: string, enc: 'base64'): Uint8Array;
+  };
+}).Buffer;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (nativeToBase64) return nativeToBase64.call(bytes);
+  if (nodeBuffer) return nodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  // Chunked at a multiple of 3 bytes (24,576 = 3 × 8,192) so each btoa() call produces unpadded
+  // base64 without allocating one multi-megabyte intermediate binary string.
+  const CHUNK = 24576;
+  let out = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + CHUNK));
+    out += btoa(String.fromCharCode.apply(null, sub as unknown as number[]));
+  }
+  return out;
 }
 
-function fromBase64(s: string) {
-  const bin = atob(s);
-  const bytes = new Uint8Array(bin.length - (bin.length % 4));
-  for (let i = 0; i < bytes.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Float32Array(bytes.buffer);
+function base64ToBytes(s: string): Uint8Array {
+  if (nativeFromBase64) {
+    try {
+      return nativeFromBase64(s);
+    } catch {
+      /* fall through to tolerant decoder */
+    }
+  }
+  if (nodeBuffer) {
+    const b = nodeBuffer.from(s, 'base64');
+    return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  }
+  let end = s.length;
+  while (end > 0 && (s.charCodeAt(end - 1) === 61 || s.charCodeAt(end - 1) <= 32)) end--;
+  const maxBytes = Math.floor((end * 3) / 4);
+  const out = new Uint8Array(maxBytes);
+  let o = 0, acc = 0, bits = 0;
+  for (let i = 0; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 256) continue;
+    const v = B64_DEC[c];
+    if (v === 255) continue;
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o++] = (acc >>> bits) & 255;
+    }
+  }
+  return o === out.length ? out : out.subarray(0, o);
+}
+
+function toBase64(a: Float32Array | Uint8Array) {
+  const bytes = a instanceof Uint8Array ? a : new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  return bytesToBase64(bytes);
+}
+
+function fromBase64Floats(s: string, stride: number): Float32Array {
+  const bytes = base64ToBytes(s);
+  const floats = Math.floor(bytes.byteLength / (4 * stride)) * stride;
+  if (floats <= 0) return new Float32Array(0);
+  const byteLen = floats * 4;
+  if ((bytes.byteOffset & 3) === 0) {
+    return new Float32Array(bytes.buffer, bytes.byteOffset, floats);
+  }
+  const copy = new Uint8Array(byteLen);
+  copy.set(bytes.subarray(0, byteLen));
+  return new Float32Array(copy.buffer);
 }
 
 export function encodeRecording(r: InkRecording): string {
-  return JSON.stringify(r, (_key, value) => (value instanceof Float32Array ? toBase64(value) : value));
+  const hasSeal = r.ops.some((o) => o.kind === 'seal');
+  const out = hasSeal && r.version < 2 ? { ...r, version: 2 } : !hasSeal && r.version === 2 ? { ...r, version: 1 } : r;
+  return JSON.stringify(out, (_key, value) => (value instanceof Float32Array || value instanceof Uint8Array ? toBase64(value) : value));
 }
 
 export function decodeRecording(json: string): InkRecording | null {
@@ -159,15 +250,32 @@ export function decodeRecording(json: string): InkRecording | null {
     ) {
       return null;
     }
+    const fin = (v: unknown, def: number) => (typeof v === 'number' && Number.isFinite(v) ? v : def);
     for (const op of r.ops as RecordedOp[]) {
+      // Web has no synchronous PNG seal rasteriser yet (`printSeal`); reject v2/seal recordings so
+      // existing saved ink on seal-bearing works is left untouched rather than rebuilt without seals.
       if (!op || (op.kind !== 'stroke' && op.kind !== 'erase' && op.kind !== 'clear')) return null;
-      if (op.stroke) {
-        if (typeof (op.stroke.samples as unknown) !== 'string' || !Array.isArray(op.stroke.pigment)) return null;
-        op.stroke.samples = fromBase64(op.stroke.samples as unknown as string);
-      }
-      if (op.erase) {
-        if (typeof (op.erase.points as unknown) !== 'string') return null;
-        op.erase.points = fromBase64(op.erase.points as unknown as string);
+      op.at = fin(op.at, 0);
+      if (op.kind === 'stroke') {
+        if (!op.stroke || typeof (op.stroke.samples as unknown) !== 'string' || !Array.isArray(op.stroke.pigment)) return null;
+        const s = op.stroke;
+        s.scale = fin(s.scale, 1);
+        s.sensitivity = fin(s.sensitivity, 0.35);
+        s.stabilizer = fin(s.stabilizer, 0.25);
+        s.load = fin(s.load, 0.5);
+        s.evaporation = fin(s.evaporation, 0.25);
+        s.seed = fin(s.seed, 0);
+        if (s.metal !== undefined) s.metal = fin(s.metal, 0);
+        s.pigment = [fin(s.pigment[0], 0), fin(s.pigment[1], 0), fin(s.pigment[2], 0)];
+        const arr = fromBase64Floats(s.samples as unknown as string, STROKE_STRIDE);
+        for (let i = 0; i < arr.length; i++) if (!Number.isFinite(arr[i])) arr[i] = 0;
+        s.samples = arr;
+      } else if (op.kind === 'erase') {
+        if (!op.erase || typeof (op.erase.points as unknown) !== 'string') return null;
+        op.erase.radius = Math.max(0, fin(op.erase.radius, 0));
+        const arr = fromBase64Floats(op.erase.points as unknown as string, eraseStride(op.erase));
+        for (let i = 0; i < arr.length; i++) if (!Number.isFinite(arr[i])) arr[i] = 0;
+        op.erase.points = arr;
       }
     }
     return { version: r.version, width: r.width, height: r.height, fromBlank: !!r.fromBlank, ops: r.ops };
@@ -194,7 +302,40 @@ export class InkRecorder {
   private nextTag = 1;
   /** The op being written, its tag, and the touch time it began at. */
   private current: { tag: number; op: RecordedOp; start: number } | null = null;
-  private values: number[] = [];
+  private buf = new Float32Array(256);
+  private bufLen = 0;
+
+  private pushFloats3(a: number, b: number, c: number) {
+    if (this.bufLen + 3 > this.buf.length) this.growBuf(3);
+    const d = this.buf;
+    let o = this.bufLen;
+    d[o++] = a; d[o++] = b; d[o++] = c;
+    this.bufLen = o;
+  }
+
+  private pushFloats5(a: number, b: number, c: number, e: number, f: number) {
+    if (this.bufLen + 5 > this.buf.length) this.growBuf(5);
+    const d = this.buf;
+    let o = this.bufLen;
+    d[o++] = a; d[o++] = b; d[o++] = c; d[o++] = e; d[o++] = f;
+    this.bufLen = o;
+  }
+
+  private pushFloats7(a: number, b: number, c: number, e: number, f: number, g: number, h: number) {
+    if (this.bufLen + 7 > this.buf.length) this.growBuf(7);
+    const d = this.buf;
+    let o = this.bufLen;
+    d[o++] = a; d[o++] = b; d[o++] = c; d[o++] = e; d[o++] = f; d[o++] = g; d[o++] = h;
+    this.bufLen = o;
+  }
+
+  private growBuf(need: number) {
+    let cap = this.buf.length * 2;
+    while (cap < this.bufLen + need) cap *= 2;
+    const next = new Float32Array(cap);
+    next.set(this.buf.subarray(0, this.bufLen));
+    this.buf = next;
+  }
 
   /** Starts over on a sheet of this size. `recording` continues one from storage; `blank` says
    *  whether the sheet is empty, which is what makes a fresh recording complete. */
@@ -204,7 +345,7 @@ export class InkRecorder {
     this.ops = [];
     this.undone.clear();
     this.current = null;
-    this.values = [];
+    this.bufLen = 0;
     // A recording made on a sheet simulated finer (on an iPad) carries on at this resolution.
     const scaled = recording && !blank ? scaleRecording(recording, width, height) : null;
     if (scaled) {
@@ -218,7 +359,7 @@ export class InkRecorder {
   /** A new step closes off redo, so whatever was undone is gone for good. */
   private startStep() {
     this.current = null;
-    this.values = [];
+    this.bufLen = 0;
     if (this.undone.size) {
       this.ops = this.ops.filter((o) => !this.undone.has(o.tag));
       this.undone.clear();
@@ -251,7 +392,7 @@ export class InkRecorder {
   add(s: BrushSample) {
     const c = this.current;
     if (!c || c.op.kind !== 'stroke') return;
-    this.values.push(s.time - c.start, s.position[0], s.position[1], s.force, s.altitude, s.azimuth[0], s.azimuth[1]);
+    this.pushFloats7(s.time - c.start, s.position[0], s.position[1], s.force, s.altitude, s.azimuth[0], s.azimuth[1]);
   }
 
   /** Opens a pass of the rubber; `radius` 0 for whole cells. Returns the tag for its undo step. */
@@ -264,31 +405,31 @@ export class InkRecorder {
   erasedAt(p: { x: number; y: number }, time: number) {
     const c = this.current;
     if (!c || !c.op.erase || c.op.erase.radius <= 0) return;
-    this.values.push(time - c.start, p.x, p.y);
+    this.pushFloats3(time - c.start, p.x, p.y);
   }
 
   erasedCell(cell: SheetBox, time: number) {
     const c = this.current;
     if (!c || !c.op.erase || c.op.erase.radius !== 0) return;
-    this.values.push(time - c.start, cell.x0, cell.y0, cell.x1, cell.y1);
+    this.pushFloats5(time - c.start, cell.x0, cell.y0, cell.x1, cell.y1);
   }
 
   /** The stroke or rubbing in progress is done and stays. */
   finish() {
     const c = this.current;
     if (!c) return;
-    const data = new Float32Array(this.values);
+    const data = this.buf.slice(0, this.bufLen);
     if (c.op.stroke) c.op.stroke.samples = data;
     if (c.op.erase) c.op.erase.points = data;
     this.ops.push({ tag: c.tag, op: c.op });
     this.current = null;
-    this.values = [];
+    this.bufLen = 0;
   }
 
   /** The stroke in progress was taken back before it was finished. */
   abandon() {
     this.current = null;
-    this.values = [];
+    this.bufLen = 0;
   }
 
   /** The sheet was cleared. Returns the tag for its undo step. */
@@ -308,26 +449,35 @@ export class InkRecorder {
 
   /** What is on the sheet now, from the last time it was blank. */
   get recording(): InkRecording {
-    let kept = this.ops.filter((o) => !this.undone.has(o.tag)).map((o) => o.op);
+    let from = 0;
     let blank = this.fromBlank;
-    const i = kept.map((o) => o.kind).lastIndexOf('clear');
-    if (i >= 0) {
-      kept = kept.slice(i + 1);
-      blank = true;
+    for (let i = this.ops.length - 1; i >= 0; i--) {
+      const item = this.ops[i];
+      if (!this.undone.has(item.tag) && item.op.kind === 'clear') {
+        from = i + 1;
+        blank = true;
+        break;
+      }
     }
-    return { version: RECORDING_VERSION, width: this.width, height: this.height, fromBlank: blank, ops: kept };
+    const kept: RecordedOp[] = [];
+    for (let i = from; i < this.ops.length; i++) {
+      const item = this.ops[i];
+      if (!this.undone.has(item.tag)) kept.push(item.op);
+    }
+    const hasSeal = kept.some((o) => o.kind === 'seal');
+    return { version: hasSeal ? 2 : 1, width: this.width, height: this.height, fromBlank: blank, ops: kept };
   }
 
   get isReplayable() {
-    let hasStroke = false;
+    let hasMark = false;
     for (let i = this.ops.length - 1; i >= 0; i--) {
       const item = this.ops[i];
       if (this.undone.has(item.tag)) continue;
-      if (item.op.kind === 'stroke') {
+      if (item.op.kind === 'stroke' || item.op.kind === 'seal') {
         if (this.fromBlank) return true;
-        hasStroke = true;
+        hasMark = true;
       } else if (item.op.kind === 'clear') {
-        return hasStroke;
+        return hasMark;
       }
     }
     return false;
@@ -343,6 +493,7 @@ export interface PlaybackSheet {
   applyStamps?(contact: StampList, seep: StampList, min: Vec2, max: Vec2, now: number): void;
   erase(a: { x: number; y: number }, b: { x: number; y: number }, radius: number): SheetBox | null;
   eraseBox(box: SheetBox): SheetBox | null;
+  printSeal?(seal: RecordedSeal): SheetBox | null;
   clear(): void;
 }
 
@@ -387,6 +538,13 @@ export class InkPlayer {
 
   get isFinished() {
     return this.index >= this.recording.ops.length;
+  }
+
+  /** Seconds until the next recorded operation starts while between ops (`0` if an op is active). */
+  idleGap(): number {
+    if (this.strokeOpen || this.used > 0) return 0;
+    const next = this.index < this.starts.length ? this.starts[this.index] : this.duration;
+    return Math.max(0, next - this.clock);
   }
 
   private sample(stroke: RecordedStroke, i: number, start: number): BrushSample {
@@ -464,6 +622,7 @@ export class InkPlayer {
           }
           if (this.used >= count) {
             engine.end();
+            flush();
             this.strokeOpen = false;
             done = true;
           } else {
@@ -503,6 +662,21 @@ export class InkPlayer {
             this.used++;
           }
           done = this.used >= count;
+        }
+      } else if (op.kind === 'seal') {
+        flush();
+        const seal = op.seal;
+        if (!seal) {
+          done = true;
+        } else {
+          if (this.used === 0) {
+            sheet.beginStroke();
+            const scaled: RecordedSeal = { ...seal, x: seal.x * kx, y: seal.y * ky, width: seal.width * kx, height: seal.height * ky };
+            const box = sheet.printSeal?.(scaled);
+            if (box) rubbed.push(box);
+            this.used = 1;
+          }
+          done = local >= seal.duration;
         }
       } else {
         flush();

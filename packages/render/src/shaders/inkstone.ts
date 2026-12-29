@@ -166,6 +166,10 @@ void main() {
   float tx = uPrev.w;
   vec2 c = vUV * 2.0 - 1.0;
   float r = length(c);
+  if (r < RP - 0.036 || r > RO - 0.004) {
+    outColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
   vec2 e = r > 1e-4 ? c / r : vec2(1.0, 0.0);
   vec2 tng = vec2(-e.y, e.x);
 

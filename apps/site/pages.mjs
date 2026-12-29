@@ -14,7 +14,7 @@ export const PAGES = [
   { id: 'support', path: 'support/', render: support },
 ];
 
-const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const plain = (s) => String(s).replace(/<[^>]*>/g, '');
 
 // ctx: { t, locale, locales, page, base, href(pageId, locale?) }

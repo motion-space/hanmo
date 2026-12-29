@@ -8,21 +8,39 @@ final class BrushState {
     /// 粗细倍率
     var scale: Float = 1
     /// 含墨量 0…1。0.8 以上为饱墨（易涨墨），在砚边逼墨可降下来。
-    var load: Float = 0
+    var load: Float = 0 {
+        didSet { if load != oldValue, !suppressNotify { onChange?() } }
+    }
     /// 压感灵敏度 0…1：越高，越轻的力就能把笔按开。
     var sensitivity: Float = 0.35
     /// 防抖强度 0…1：越高，笔迹越是慢半拍地跟着手走，手抖被抹平。
     var stabilizer: Float = 0.25
     /// 笔上墨的色料强度（吸收率 × 浓度）
-    var pigment = SIMD3<Float>(repeating: 2.4)
+    var pigment = SIMD3<Float>(repeating: 2.4) {
+        didSet { if pigment != oldValue, !suppressNotify { onChange?() } }
+    }
     /// 砚池里墨的色料强度
     var poolPigment = SIMD3<Float>(repeating: 2.4)
     /// 笔上墨里的金（泥金），0 为没有
-    var metal: Float = 0
+    var metal: Float = 0 {
+        didSet { if metal != oldValue, !suppressNotify { onChange?() } }
+    }
     /// 砚池里墨的金
     var poolMetal: Float = 0
     /// 清水盂里已经洗进去的墨（吸收率）。换水归零。
     var waterMurk = SIMD3<Float>()
+    /// Invoked when `load`, `pigment`, or `metal` changes, or at stroke end.
+    var onChange: (() -> Void)?
+    /// True during a terminal notification (e.g. stroke end) that must not be dropped by throttling.
+    private(set) var isTerminalChange = false
+    private var suppressNotify = false
+
+    func notifyTerminalChange() {
+        guard onChange != nil else { return }
+        isTerminalChange = true
+        onChange?()
+        isTerminalChange = false
+    }
 
     var maxWidthCM: Float { Float(kind.widthCM) * scale }
 
@@ -48,17 +66,23 @@ final class BrushState {
 
     /// 蘸墨：笔在砚池中停留，墨量上升并与池中墨色按量混合。
     func dip(dt: Float, press: Float) {
+        let prevLoad = load, prevPigment = pigment, prevMetal = metal
+        suppressNotify = true
         let added = min(1 - load, dt * (0.9 + 1.6 * press))
-        guard added > 0 else {
+        if added <= 0 {
             let k = min(1, dt * 1.5)
             pigment += (poolPigment - pigment) * k
             mixMetal(metal + (poolMetal - metal) * k)
-            return
+        } else {
+            let total = load + added
+            pigment = (pigment * load + poolPigment * added) / max(total, 1e-4)
+            mixMetal((metal * load + poolMetal * added) / max(total, 1e-4))
+            load = total
         }
-        let total = load + added
-        pigment = (pigment * load + poolPigment * added) / max(total, 1e-4)
-        mixMetal((metal * load + poolMetal * added) / max(total, 1e-4))
-        load = total
+        suppressNotify = false
+        if load != prevLoad || pigment != prevPigment || metal != prevMetal {
+            onChange?()
+        }
     }
 
     /// 逼墨 / 舔笔：在砚边刮过 `distance`（以砚台直径为 1）。返回被刮下的墨量。
@@ -144,7 +168,10 @@ final class DeskSession: ObservableObject {
     /// Bumped when the water is changed, to wake the bowl.
     @Published var waterEpoch = 0
 
-    private var timer: Timer?
+    private var lastMeterTime: CFTimeInterval = 0
+    private var meterWork: DispatchWorkItem?
+    private var persistWork: DispatchWorkItem?
+    private var persistPending = false
 
     init() {
         let defaults = UserDefaults.standard
@@ -170,20 +197,62 @@ final class DeskSession: ObservableObject {
         brushState.pigment = ink.pigment
         brushState.poolMetal = ink.metal
         brushState.metal = ink.metal
+        meter.value = Double(brushState.load)
         meter.inkRGB = brushState.inkRGB
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let load = Double(self.brushState.load)
-                if abs(load - self.meter.value) > 0.004 { self.meter.value = load }
-                let rgb = self.brushState.inkRGB
-                if simd_distance(rgb, self.meter.inkRGB) > 0.01 { self.meter.inkRGB = rgb }
+        brushState.onChange = { [weak self] in
+            guard let self else { return }
+            let terminal = self.brushState.isTerminalChange || self.brushState.load == 0
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.handleBrushChange(terminal: terminal)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleBrushChange(terminal: terminal)
+                }
             }
         }
     }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        meterWork?.cancel()
+        persistWork?.cancel()
+    }
+
+    private func handleBrushChange(terminal: Bool) {
+        let now = CACurrentMediaTime()
+        let interval: CFTimeInterval = 0.1
+        if terminal || now - lastMeterTime >= interval {
+            meterWork?.cancel()
+            meterWork = nil
+            applyMeter(exact: terminal, now: now)
+            return
+        }
+        guard meterWork == nil else { return }
+        let delay = max(0.01, interval - (now - lastMeterTime))
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.meterWork = nil
+                self.applyMeter(exact: true, now: CACurrentMediaTime())
+            }
+        }
+        meterWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func applyMeter(exact: Bool, now: CFTimeInterval) {
+        lastMeterTime = now
+        let load = Double(brushState.load)
+        if exact ? (meter.value != load) : (abs(load - meter.value) > 0.004) {
+            meter.value = load
+        }
+        let rgb = brushState.inkRGB
+        if exact ? (meter.inkRGB != rgb) : (simd_distance(rgb, meter.inkRGB) > 0.01) {
+            meter.inkRGB = rgb
+        }
+    }
 
     /// 换一盂清水
     func changeWater() {
@@ -192,6 +261,22 @@ final class DeskSession: ObservableObject {
     }
 
     private func persist() {
+        persistPending = true
+        persistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushPersist()
+            }
+        }
+        persistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
+    func flushPersist() {
+        persistWork?.cancel()
+        persistWork = nil
+        guard persistPending else { return }
+        persistPending = false
         let defaults = UserDefaults.standard
         defaults.set(brush.id, forKey: "brush")
         defaults.set(brushScale, forKey: "brushScale")

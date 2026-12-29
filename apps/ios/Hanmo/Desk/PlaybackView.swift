@@ -113,9 +113,11 @@ struct PlaybackView: View {
     }
 
     private func start() {
+        let diamond = artwork.couplet?.spec.single == true
         canvas.setPaper(artwork.paper)
         canvas.setGuide(artwork.guide)
         canvas.layOut(widthCM: artwork.widthCM, heightCM: artwork.heightCM, ink: nil)
+        canvas.setDecor(artwork.printedDecor, widthCM: artwork.widthCM, heightCM: artwork.heightCM, diamond: diamond)
         canvas.setSpeed(speed)
         canvas.play(recording)
     }

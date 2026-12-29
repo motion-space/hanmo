@@ -193,6 +193,13 @@ struct InkRecording: Codable {
                 e.points = floats.withUnsafeBufferPointer { Data(buffer: $0) }
                 copy.erase = e
             }
+            if var sl = copy.seal {
+                sl.x *= kx
+                sl.y *= ky
+                sl.width *= kx
+                sl.height *= ky
+                copy.seal = sl
+            }
             return copy
         }
         return InkRecording(version: version, width: w, height: h, fromBlank: fromBlank, ops: scaledOps)
@@ -200,7 +207,7 @@ struct InkRecording: Codable {
 
     /// There is something to play, and nothing from before the recording is missing.
     var isReplayable: Bool {
-        fromBlank && ops.contains { $0.kind == .stroke }
+        fromBlank && ops.contains { $0.kind == .stroke || $0.kind == .seal }
     }
 
     // MARK: File
@@ -286,7 +293,14 @@ final class InkRecorder {
 
     func add(_ s: BrushSample) {
         guard let current, current.op.kind == .stroke else { return }
-        values += [Float(s.time - current.start), s.position.x, s.position.y, s.force, s.altitude, s.azimuth.x, s.azimuth.y]
+        values.reserveCapacity(values.count + 7)
+        values.append(Float(s.time - current.start))
+        values.append(s.position.x)
+        values.append(s.position.y)
+        values.append(s.force)
+        values.append(s.altitude)
+        values.append(s.azimuth.x)
+        values.append(s.azimuth.y)
     }
 
     /// Opens a pass of the rubber; `radius` 0 for whole cells. Returns the tag for its undo step.
@@ -299,12 +313,20 @@ final class InkRecorder {
 
     func erased(at p: SIMD2<Float>, time: TimeInterval) {
         guard let current, current.op.erase?.radius ?? 0 > 0 else { return }
-        values += [Float(time - current.start), p.x, p.y]
+        values.reserveCapacity(values.count + 3)
+        values.append(Float(time - current.start))
+        values.append(p.x)
+        values.append(p.y)
     }
 
     func erased(cell: PaperRenderer.Box, time: TimeInterval) {
         guard let current, current.op.kind == .erase, current.op.erase?.radius == 0 else { return }
-        values += [Float(time - current.start), Float(cell.x0), Float(cell.y0), Float(cell.x1), Float(cell.y1)]
+        values.reserveCapacity(values.count + 5)
+        values.append(Float(time - current.start))
+        values.append(Float(cell.x0))
+        values.append(Float(cell.y0))
+        values.append(Float(cell.x1))
+        values.append(Float(cell.y1))
     }
 
     /// The stroke or rubbing in progress is done and stays.
@@ -360,16 +382,16 @@ final class InkRecorder {
     }
 
     var isReplayable: Bool {
-        // Check the most recent live ops first. A stroke on a sheet started blank can
-        // answer immediately; a legacy sheet needs a clear before its first replayable ink.
-        var hasStroke = false
+        // Check the most recent live ops first. A stroke or seal on a sheet started blank can
+        // answer immediately; a legacy sheet needs a clear before its first replayable mark.
+        var hasMark = false
         for item in ops.reversed() where !undone.contains(item.tag) {
             switch item.op.kind {
-            case .stroke:
+            case .stroke, .seal:
                 if fromBlank { return true }
-                hasStroke = true
-            case .clear: return hasStroke
-            case .erase, .seal: continue
+                hasMark = true
+            case .clear: return hasMark
+            case .erase: continue
             }
         }
         return false
@@ -417,10 +439,29 @@ final class InkPlayer {
     var isFinished: Bool { index >= recording.ops.count }
     /// The op being played.
     var opIndex: Int { index }
+    /// True when standing in an inter-op pause with no active stroke, erase, or held seal.
+    var isIdleBetweenOps: Bool { !strokeOpen && used == 0 }
+    /// Playback timestamp when the next op begins, or `duration` after the last op.
+    var nextWakeTime: Double? {
+        if index < starts.count { return starts[index] }
+        if clock < duration { return duration }
+        return nil
+    }
+
+    /// Fast-forwards `clock` across an idle pause without exceeding the next op start.
+    func fastForwardIdle(to target: Double) {
+        guard isIdleBetweenOps else { return }
+        let limit = nextWakeTime ?? duration
+        if target > clock {
+            clock = min(limit, target)
+        }
+    }
 
     /// Moves the clock on by `dt` and feeds the engine and the renderer what happened meanwhile.
     /// Returns areas the rubber changed, and whether the whole sheet changed.
-    func advance(dt: Double, engine: StrokeEngine, renderer: PaperRenderer, now stampNow: CFTimeInterval? = nil) -> (rubbed: [PaperRenderer.Box], cleared: Bool) {
+    func advance(dt: Double, engine: StrokeEngine, renderer: PaperRenderer,
+                 into existingCB: MTLCommandBuffer? = nil,
+                 now stampNow: CFTimeInterval? = nil) -> (rubbed: [PaperRenderer.Box], cleared: Bool) {
         clock = min(duration, clock + max(0, dt))
         var rubbed: [PaperRenderer.Box] = []
         var cleared = false
@@ -443,13 +484,13 @@ final class InkPlayer {
             strokeClock = until
         }
         func flush() {
-            guard engine.hasPendingStamps, let cb = renderer.queue.makeCommandBuffer() else { return }
+            guard engine.hasPendingStamps, let cb = existingCB ?? renderer.queue.makeCommandBuffer() else { return }
             let box = engine.withPendingStamps { pending -> PaperRenderer.Box? in
                 guard !pending.contact.isEmpty || !pending.seep.isEmpty else { return nil }
                 renderer.encodeStamps(contact: pending.contact, seep: pending.seep, bounds: (pending.min, pending.max), into: cb, now: stampNow ?? clock)
                 return (Int(pending.min.x) - 24, Int(pending.min.y) - 24, Int(pending.max.x) + 24, Int(pending.max.y) + 24)
             }
-            cb.commit()
+            if existingCB == nil { cb.commit() }
             if let box { rubbed.append(box) }
         }
         while index < recording.ops.count, clock >= starts[index] {
@@ -466,7 +507,7 @@ final class InkPlayer {
                 if !strokeOpen {
                     flush()
                     apply(stroke, engine: engine, renderer: renderer)
-                    renderer.beginStroke()
+                    renderer.beginStroke(into: existingCB)
                     let first = stroke.sample(0, startingAt: start, scale: scale)
                     engine.begin(first, seed: stroke.seed)
                     strokeClock = first.time
@@ -498,13 +539,13 @@ final class InkPlayer {
                 }
                 // Fold the last stroke's detail into the sheet first, or it would come back
                 // over what is rubbed out when the next stroke begins.
-                if used == 0 { renderer.beginStroke() }
+                if used == 0 { renderer.beginStroke(into: existingCB) }
                 while used < erase.count, erase.time(used) <= local {
                     if erase.radius > 0 {
                         let p = erase.point(used, scale: scale)
                         let from = used > 0 ? erase.point(used - 1, scale: scale) : p
-                        if let box = renderer.erase(from: from, to: p, radius: erase.radius * kr) { rubbed.append(box) }
-                    } else if let box = renderer.erase(box: erase.cell(used, scale: scale)) {
+                        if let box = renderer.erase(from: from, to: p, radius: erase.radius * kr, into: existingCB) { rubbed.append(box) }
+                    } else if let box = renderer.erase(box: erase.cell(used, scale: scale), into: existingCB) {
                         rubbed.append(box)
                     }
                     used += 1
@@ -512,10 +553,11 @@ final class InkPlayer {
                 done = used >= erase.count
             case .clear:
                 flush()
-                renderer.clear()
+                renderer.clear(into: existingCB)
                 cleared = true
                 done = true
             case .seal:
+                flush()
                 guard let seal = op.seal, let print = SealPrint(png: seal.print), seal.pigment.count == 3 else {
                     done = true
                     break
@@ -523,13 +565,16 @@ final class InkPlayer {
                 // Fold the last stroke's detail into the sheet first, as for the rubber. The
                 // print shows when the seal lifts, after it has been held down as long as it was.
                 if used == 0 {
-                    renderer.beginStroke()
+                    renderer.beginStroke(into: existingCB)
                     used = 1
                 }
                 guard local >= seal.duration else { break }
                 if let box = renderer.printSeal(cover: print.cover, width: print.width, height: print.height,
-                                                center: SIMD2(seal.x, seal.y), size: SIMD2(seal.width, seal.height),
-                                                rotation: seal.rotation, pigment: SIMD3(seal.pigment[0], seal.pigment[1], seal.pigment[2])) {
+                                                center: SIMD2(seal.x * scale.x, seal.y * scale.y),
+                                                size: SIMD2(seal.width * scale.x, seal.height * scale.y),
+                                                rotation: seal.rotation,
+                                                pigment: SIMD3(seal.pigment[0], seal.pigment[1], seal.pigment[2]),
+                                                into: existingCB) {
                     rubbed.append(box)
                 }
                 done = true

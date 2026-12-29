@@ -96,6 +96,7 @@ export class PaperScene implements Drawable {
   private pencilSeen = false;
   private strokeHasSnapshot = false;
   private strokeSavedLoad = 0;
+  private timeOffset: number | null = null;
   private eraserOpened = false;
   private demo: DemoPlayer | null = null;
   private touches = new Map<number, { x: number; y: number }>();
@@ -220,9 +221,8 @@ export class PaperScene implements Drawable {
     const side = Math.min(4096, Math.max(this.renderer.fineWidth, this.renderer.fineHeight, 1024));
     void decorPicture(this.decor, cm.w, cm.h, this.renderer.guide, side)
       .then((picture) => {
-        if (this.disposed || asked !== this.decorAsked) return picture?.close();
-        this.renderer.setDecorImage(picture);
-        picture?.close();
+        if (this.disposed || asked !== this.decorAsked) return;
+        this.renderer.setDecorImage(picture, true);
         this.changed();
       })
       .catch((e) => console.warn('Decoration not drawn', e));
@@ -317,9 +317,9 @@ export class PaperScene implements Drawable {
     this.changed();
   }
 
-  /** The copybook's picture, premultiplied; null takes it off the sheet. */
-  setCopybookImage(source: TexImageSource | null) {
-    this.renderer.setCopybookImage(source);
+  /** The copybook's picture; null takes it off the sheet. */
+  setCopybookImage(source: TexImageSource | null, premultiply = false) {
+    this.renderer.setCopybookImage(source, premultiply);
     this.changed();
   }
 
@@ -458,7 +458,7 @@ export class PaperScene implements Drawable {
     if (!rb) return;
     const [x, y] = this.sheetPoint({ x: e.clientX, y: e.clientY });
     const p = { x, y };
-    const time = e.timeStamp / 1000;
+    const time = this.eventTime(e);
     if (rb.kind === 'free') {
       if (this.rubbedAt && Math.hypot(p.x - this.rubbedAt.x, p.y - this.rubbedAt.y) < 0.5) return;
       const radius = (rb.diameterCM / 2) * this.engine.pxPerCM;
@@ -568,7 +568,11 @@ export class PaperScene implements Drawable {
     if (r.width === 0) return;
     this.engine.cancel();
     r.clear();
-    this.player = new InkPlayer(recording, r.width / Math.max(1, recording.width));
+    this.player = new InkPlayer(
+      recording,
+      r.width / Math.max(1, recording.width),
+      r.height / Math.max(1, recording.height),
+    );
     this.playbackPaused = false;
     this.playSimClock = 0;
     this.changed();
@@ -715,6 +719,14 @@ export class PaperScene implements Drawable {
 
   // MARK: Pointers
 
+  private eventTime(e: PointerEvent): number {
+    const raw = e.timeStamp / 1000;
+    const t = now();
+    if (!Number.isFinite(raw) || raw <= 0) return t;
+    if (this.timeOffset === null) this.timeOffset = t - raw;
+    return raw + this.timeOffset;
+  }
+
   private sample(e: PointerEvent): BrushSample {
     const isPencil = e.pointerType === 'pen';
     const tilt = isPencil ? penTilt(e) : { altitude: Math.PI / 2, azimuth: null };
@@ -723,7 +735,7 @@ export class PaperScene implements Drawable {
       force: isPencil ? e.pressure : 0,
       altitude: tilt.altitude,
       azimuth: tilt.azimuth ?? [0, 0],
-      time: e.timeStamp / 1000,
+      time: this.eventTime(e),
       isPencil,
     };
   }
@@ -764,7 +776,6 @@ export class PaperScene implements Drawable {
       if (this.drawingPointer !== null && this.pencilSeen) return;
       this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this.touches.size === 2) {
-        // A second finger: this is a pinch, not a stroke.
         if (this.drawingPointer !== null && !this.pencilSeen) this.cancelStroke();
         this.pinch = this.pinchState();
         return;
@@ -789,6 +800,7 @@ export class PaperScene implements Drawable {
     }
     if (this.drawingPointer !== null) return;
     this.drawingPointer = e.pointerId;
+    this.timeOffset = now() - e.timeStamp / 1000;
     r.hover[3] = 0;
     if (this.rubber) {
       // One drag of the rubber is one undo step, opened lazily once something is rubbed.
