@@ -13,6 +13,8 @@ struct DemoStroke {
     var load: Float?
     /// Radians above the sheet.
     var altitude: Float = 1.1
+    /// Direction the back of the Pencil leans towards, in sheet space.
+    var azimuth = SIMD2<Float>(0.6, 0.8)
     /// Seconds resting on the paper before moving.
     var hold: Double = 0
     /// Scales the pigment strength of the ink (1 = as dipped).
@@ -74,6 +76,18 @@ struct DemoStroke {
             DemoStroke(points: line(SIMD2(0.55, y), SIMD2(0.95, y)), duration: 0.22, force: { _ in 0.36 }, load: Float(load), pause: 0.1),
         ]
     }
+
+    /// The brush laid over and swept sideways (侧锋) as it empties: straight across the hairs on
+    /// the left, in a curve on the right. Launch with `-demo -demoSide`.
+    static let sideSuite: [DemoStroke] = [0.5, 0.32, 0.22, 0.14, 0.08].enumerated().flatMap { i, load -> [DemoStroke] in
+        let y = 0.14 + 0.18 * Float(i)
+        return [
+            DemoStroke(points: line(SIMD2(0.06, y), SIMD2(0.44, y - 0.02)), duration: 0.8, force: { _ in 0.3 }, load: Float(load),
+                       altitude: 0.35, azimuth: SIMD2(0.26, 0.97), pause: 0.1),
+            DemoStroke(points: line(SIMD2(0.56, y), SIMD2(0.94, y), bow: 0.05), duration: 0.5, force: { t in 0.2 + 0.2 * sin(t * .pi) }, load: Float(load),
+                       altitude: 0.35, azimuth: SIMD2(0.26, 0.97), pause: 0.1),
+        ]
+    }
 }
 
 /// Feeds a list of strokes to the engine in real time.
@@ -101,14 +115,14 @@ final class DemoPlayer {
     private func sample(_ stroke: DemoStroke, t: Float, time: TimeInterval) -> BrushSample {
         if stroke.points.count == 1 {
             return BrushSample(position: stroke.points[0] * size, force: stroke.force(t), altitude: stroke.altitude,
-                               azimuth: SIMD2(0.6, 0.8), time: time, isPencil: true)
+                               azimuth: stroke.azimuth, time: time, isPencil: true)
         }
         let f = t * Float(stroke.points.count - 1)
         let i = min(stroke.points.count - 2, Int(f))
         let p = stroke.points[i] + (stroke.points[i + 1] - stroke.points[i]) * (f - Float(i))
         // Forces in the suite are written for a sensitivity of 1.
         return BrushSample(position: p * size, force: stroke.force(t), altitude: stroke.altitude,
-                           azimuth: SIMD2(0.6, 0.8), time: time, isPencil: true)
+                           azimuth: stroke.azimuth, time: time, isPencil: true)
     }
 
     func restore(engine: StrokeEngine) {

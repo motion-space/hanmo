@@ -134,6 +134,7 @@ float stampContact(vec2 p, vec4 pt, float edge) {
   float cov = 1.0 - smoothstep(-edge - feather * 0.35, edge + feather, d + sMisc.x * ((grain - 0.5) * 4.0 + (pt.r - 0.4) * 3.0));
 
   // Bristles: each hair carries its own amount of ink; tracks stay coherent along the stroke.
+  // sMisc.zw is the way the brush goes, not the way it lies, so a sideways sweep keeps them too.
   vec2 axis = sMisc.zw;
   float lat = dot(p - sTipRoot.zw, vec2(-axis.y, axis.x)) / max(sRadii.y, 0.5);
   float hairs = 7.0 + sRadii.y * 0.5;

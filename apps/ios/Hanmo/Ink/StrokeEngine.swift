@@ -38,7 +38,12 @@ final class StrokeEngine {
     private var press: Float = 0
     /// 0…1: how far a hand with no force sensor has sunk the brush in by lingering (顿笔).
     private var dwell: Float = 0
-    private var axis = SIMD2<Float>(0, -1)
+    /// The way the hairs are being drawn over the paper, which is what their tracks follow: the
+    /// way the brush is going, not the way it lies. Laid over and swept sideways (侧锋), the hairs
+    /// still trail along the sweep.
+    private var track = SIMD2<Float>(0, -1)
+    /// Whether the brush has moved yet in this stroke; until then the tracks lie as the hairs do.
+    private var tracking = false
     private var travel = SIMD2<Float>(0, 1)
     private var pendingStep: Float = 0
     private var speed: Float = 0
@@ -162,7 +167,8 @@ final class StrokeEngine {
         entry = entryAt(s.time)
         press = targetPress(s) * 0.5
         width = footprintWidth(press: press, tilt: tilt(s))
-        axis = simd_length(s.azimuth) > 0.1 ? simd_normalize(s.azimuth) : SIMD2(0.5, 0.86)
+        track = simd_length(s.azimuth) > 0.1 ? simd_normalize(s.azimuth) : SIMD2(0.5, 0.86)
+        tracking = false
         deposit(root: root, tip: tip, width: width, stepLength: 0)
     }
 
@@ -217,6 +223,7 @@ final class StrokeEngine {
             let totalStep = segLength + pendingStep
             pendingStep = 0
             travel = seg / segLength
+            steer(travel, step: segLength)
             speed += (segLength / dt - speed) * 0.35
             let spacing = max(0.75, min(width, newWidth) * 0.09)
             let count = max(1, Int((segLength / spacing).rounded(.up)))
@@ -235,6 +242,7 @@ final class StrokeEngine {
             width = newWidth
         } else if simd_distance(aim, root) > 0.35, segLength > 1e-4 {
             travel = seg / segLength
+            steer(travel, step: segLength)
             speed += (segLength / dt - speed) * 0.35
             root = newRoot
             tip = newTip
@@ -255,6 +263,21 @@ final class StrokeEngine {
             deposit(root: root, tip: tip, width: width, stepLength: 0)
         }
         momentum = max(speed, momentum * exp(-dt / (Self.liftTime + Self.flickTime * flick)))
+    }
+
+    /// Turns the tracks of the hairs the way the brush has just gone, `step` px of it. They come
+    /// round within a tenth of the brush's width, so a tremor of the hand does not shake them, and
+    /// every footprint of a straight run agrees on where each hair went.
+    private func steer(_ to: SIMD2<Float>, step: Float) {
+        guard tracking else {
+            tracking = true
+            track = to
+            return
+        }
+        let turned = track + (to - track) * (1 - exp(-step / max(1, 0.1 * width)))
+        let length = simd_length(turned)
+        // Doubling straight back passes through nothing: take the new way at once.
+        track = length > 1e-3 ? turned / length : to
     }
 
     /// 0…1: how much the stroke is one that ends in a flick, those that leave to the left or upwards.
@@ -288,6 +311,7 @@ final class StrokeEngine {
             let f = 1 - sharp * (1 - endWidth) * (1 - max(0.07, pow(1 - Float(i) / Float(count), 1.15)))
             let wi = w * f
             r += along * stepLength
+            steer(along, step: stepLength)
             let back = tp - r
             let backLength = simd_length(back)
             let leash = wi * 0.85
@@ -418,8 +442,6 @@ final class StrokeEngine {
         let dryness = currentDryness
         let rootRadius = max(0.6, w * 0.5)
         let tipRadius = max(0.4, w * 0.11)
-        let d = r - tp
-        if simd_length(d) > 0.5 { axis = simd_normalize(d) }
         let pg = brush.dye * pigment
         let body = brush.body
         let feather = Float(paper.absorbency) * min(1, water / 1.5) * 5 * pxPerCM / 36 * (1 - body)
@@ -433,7 +455,7 @@ final class StrokeEngine {
             tipRoot: SIMD4(tp.x, tp.y, r.x, r.y),
             radii: SIMD4(tipRadius, rootRadius, dryness, distance),
             pigment: SIMD4(pg.x, pg.y, pg.z, water),
-            misc: SIMD4(rough, seed, axis.x, axis.y),
+            misc: SIMD4(rough, seed, track.x, track.y),
             extra: SIMD4(feather, 4.2 * brush.metal * (0.6 + 0.4 * min(1, load / 0.3)), 0, 0))
     }
 }
