@@ -371,7 +371,7 @@ uniform vec4 uGuideColor; // rgb, alpha
 uniform vec4 uHover;      // uv.xy, height 0…1, strength
 uniform vec4 uMisc;       // fleck strength, 0 plain / 1 with shadow / 2 no paper, aspect (w/h), guides on/off
 uniform float uViewH;     // target height in px, to turn gl_FragCoord.y downwards
-uniform vec4 uGold;       // gold on the sheet (0/1), sheet size in cm
+uniform vec4 uGold;       // gold on the sheet (0/1), sheet size in cm, the same light all over (0/1)
 uniform vec4 uFineBounds; // UV bounds that can sample nonzero detail
 uniform vec4 uStrokeBounds;
 out vec4 outColor;
@@ -593,7 +593,7 @@ void main() {
   }
 
   // Soft light falling across the desk.
-  col *= 0.97 + 0.05 * (1.0 - uv.y) - 0.02 * uv.x;
+  if (uGold.w < 0.5) col *= 0.97 + 0.05 * (1.0 - uv.y) - 0.02 * uv.x;
   outColor = vec4(col, 1.0);
 }`;
 

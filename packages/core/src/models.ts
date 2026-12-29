@@ -102,6 +102,8 @@ export interface PaperKind {
   fiber: number;
   /** 洒金 */
   flecks: number;
+  /** 底色处处一样：不受桌上那层柔光，导出的底就是 tint 本身 */
+  even?: boolean;
 }
 
 export const PAPERS: PaperKind[] = [
@@ -110,6 +112,7 @@ export const PAPERS: PaperKind[] = [
   { id: 'shu', name: '熟宣', detail: '不洇不走墨，线条清晰', tint: rgb(0.94, 0.925, 0.875), guide: rgb(0.72, 0.2, 0.15), absorbency: 0.07, grain: 0.25, friction: 0.25, fiber: 0.3, flecks: 0 },
   { id: 'maobian', name: '毛边纸', detail: '竹浆练习纸，涩而易出飞白', tint: rgb(0.9, 0.83, 0.64), guide: rgb(0.7, 0.22, 0.14), absorbency: 0.6, grain: 0.8, friction: 0.8, fiber: 0.9, flecks: 0 },
   { id: 'sajin', name: '洒金红宣', detail: '熟宣加工，喜庆题字', tint: rgb(0.74, 0.13, 0.1), guide: rgb(0.93, 0.76, 0.36), absorbency: 0.1, grain: 0.3, friction: 0.3, fiber: 0.25, flecks: 1 },
+  { id: 'bai', name: '白纸', detail: '纯白底，便于导出后再用', tint: rgb(1, 1, 1), guide: rgb(0.72, 0.2, 0.15), absorbency: 0.3, grain: 0.35, friction: 0.4, fiber: 0, flecks: 0, even: true },
 ];
 
 export const findPaper = (id: string): PaperKind => PAPERS.find((p) => p.id === id) ?? PAPERS[0];
