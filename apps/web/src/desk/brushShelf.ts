@@ -23,11 +23,11 @@ export class BrushShelf {
 
   layout(max: number, initial: number) {
     if (max === this.max) return;
-    const first = this.max < 0;
+    const offset = this.max > 0 ? this.offset * max / this.max : initial;
     this.max = max;
     this.velocity = 0;
     this.drag = undefined;
-    this.offset = this.limit(first ? initial : this.offset);
+    this.offset = this.limit(offset);
   }
 
   begin(x: number, y: number, time: number) {

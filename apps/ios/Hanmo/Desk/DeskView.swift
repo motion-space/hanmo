@@ -125,8 +125,6 @@ struct DeskView: View {
     /// The Duo upright and bent at the hinge, which runs across the middle of the screen: the
     /// sheet keeps to the half above the crease and the dock takes the whole half below it.
     private var folded: Bool { tall && hingeBent }
-    /// The space kept clear on either side of the crease.
-    private static let creaseGap: CGFloat = 22
 
     var body: some View {
         NavigationStack {
@@ -301,7 +299,7 @@ struct DeskView: View {
                 Color.clear.allowsHitTesting(false)
                 Group {
                     if tall {
-                        tallDock(width: geo.size.width, height: folded ? geo.size.height / 2 - Self.creaseGap : nil)
+                        tallDock(width: geo.size.width, height: folded ? geo.size.height / 2 - Device.creaseGap : nil)
                     } else if compact {
                         phoneDock(size: geo.size)
                     } else {
@@ -537,7 +535,7 @@ struct DeskView: View {
             insets.bottom = canvas.maxY - dock.minY
         }
         // Bent at the hinge: the sheet stays above the crease, clear of it.
-        if folded { insets.bottom = max(insets.bottom, canvas.maxY - (canvas.minY + deskSize.height / 2 - Self.creaseGap)) }
+        if folded { insets.bottom = max(insets.bottom, canvas.maxY - (canvas.minY + deskSize.height / 2 - Device.creaseGap)) }
         return insets
     }
 

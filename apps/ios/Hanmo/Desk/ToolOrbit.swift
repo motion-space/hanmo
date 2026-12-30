@@ -66,6 +66,14 @@ final class ToolOrbit {
         link = nil
     }
 
+    /// An explicit fit stays fitted as the display changes shape. A close-up
+    /// keeps its magnification. Retarget a fit in flight without restarting it.
+    func refit(from old: CGFloat, to new: CGFloat) {
+        guard old != new else { return }
+        if link != nil, end.zoom <= old { end.zoom = new }
+        if camera.zoom <= old { camera.zoom = new }
+    }
+
     func move(to goal: ToolModel.Camera, animated: Bool) {
         if link != nil && end == goal { return }
         stop()

@@ -4,7 +4,48 @@ import { createServer } from 'vite';
 
 // Exercise the actual canvas scroll implementation on a virtual display clock.
 const vite = await createServer({ server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true } });
+const { brushLayout, brushDetail } = await vite.ssrLoadModule('/src/desk/brushLayout.ts');
 const { BrushShelf, shelfLayout } = await vite.ssrLoadModule('/src/desk/brushShelf.ts').finally(() => vite.close());
+
+test('the cover and the inner screen respect both host bars and safe areas, including off-centre folds', () => {
+  const cover = { x: 0, y: 0, w: 466, h: 678 };
+  assert.deepEqual(brushLayout({ ...cover, w: 414 }, { ...cover, w: 430, h: 658 }),
+    { preview: { x: 0, y: 0, w: 414, h: 658 } });
+  const wide = { x: 0, y: 0, w: 951, h: 669 };
+  const narrow = { ...wide, w: 418 };
+  assert.deepEqual(brushLayout(narrow, wide, { x: 453, y: 0, w: 44, h: 669 }), { preview: narrow });
+  const book = brushLayout({ ...wide, w: 905 }, wide, { x: 453, y: 0, w: 44, h: 669 });
+  assert.deepEqual(book.preview, { x: 0, y: 0, w: 453, h: 669 });
+  assert.deepEqual(book.controls, { x: 497, y: 0, w: 408, h: 669 });
+  const tall = { x: 0, y: 0, w: 669, h: 951 };
+  const upright = brushLayout(tall, { ...tall, y: 56, h: 875 }, { x: 0, y: 440, w: 669, h: 36 });
+  assert.deepEqual(upright.preview, { x: 0, y: 56, w: 669, h: 380 });
+  assert.deepEqual(upright.controls, { x: 0, y: 480, w: 669, h: 451 });
+  assert.deepEqual(brushLayout(cover, cover, { x: 406, y: 0, w: 44, h: 678 }),
+    { preview: { ...cover, w: 406 } });
+});
+
+test('a short landscape window uses a side panel for detail without splitting the shelf', () => {
+  const wide = { x: 12, y: 0, w: 896, h: 669 };
+  const shelf = brushLayout(wide, wide);
+  assert.equal(shelf.controls, undefined);
+  const detail = brushDetail(shelf.preview);
+  assert.equal(detail.controls.w, wide.w * 0.36);
+  assert.equal(detail.controls.x, detail.preview.x + detail.preview.w);
+  assert.equal(detail.controls.x + detail.controls.w, wide.x + wide.w);
+  assert.equal(brushDetail({ ...wide, h: 820 }).controls, undefined);
+});
+
+test('opening and closing the display keeps the last brush in reach', () => {
+  const shelf = new BrushShelf();
+  shelf.layout(110, 110);
+  shelf.layout(70, 0);
+  assert.equal(shelf.offset, 70);
+  shelf.layout(0, 0);
+  assert.equal(shelf.offset, 0);
+  shelf.layout(120, 120);
+  assert.equal(shelf.offset, 120);
+});
 
 test('a narrow shelf cuts into the last brush, and a wide one fits without scrolling', () => {
   for (const [width, height] of [[320, 364], [390, 540], [430, 596]]) {

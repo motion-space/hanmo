@@ -9,6 +9,8 @@ import { type Finish, brushPicture, materials, loadFinish, normalizePhoto, origi
 import { camera, slerp, stripAngle, toward, turn, upright, type View } from './brushOrbit';
 import { BrushModel } from './brushModel';
 import { BrushShelf, shelfLayout } from './brushShelf';
+import { BrushWindow, brushDetail } from './brushLayout';
+import type { Rect } from '../gfx/compositor';
 
 const dark: C = [0.055, 0.055, 0.055, 1];
 const light: C = [0.965, 0.965, 0.965, 1];
@@ -74,6 +76,7 @@ export class BrushEditor {
   private detail?: BrushDetail;
   private returning = false;
   private readonly shelf = new BrushShelf();
+  private readonly screen = new BrushWindow(() => this.ui.onInvalidate());
   private pointer?: number;
 
   private closing = false;
@@ -107,17 +110,23 @@ export class BrushEditor {
   }
 
   dispose() {
+    this.screen.dispose();
     this.detail?.dispose();
     this.ui.forget('handle.');
   }
 
   build(reveal: number) {
-    const ui = this.ui, area = clearArea(ui.width, ui.height);
+    const ui = this.ui;
+    const { preview: area, controls } = this.screen.measure(clearArea(ui.width, ui.height));
     const cx = area.x + area.w / 2;
-    const size = Math.min(0.64 * area.h, Math.max(100, area.h - 136));
-    const { step, max } = shelfLayout(area.w, size, BRUSHES.length);
-    const position = (kind: BrushKind) => step * (BRUSHES.indexOf(kind) + 0.5 - BRUSHES.length / 2);
-    this.shelf.layout(max, this.kind.id === BRUSHES[BRUSHES.length - 1].id ? max : 0);
+    const room = controls ? Math.min(area.h, controls.h) : area.h;
+    const size = Math.min(0.64 * room, Math.max(100, room - 136));
+    const count = controls ? Math.ceil(BRUSHES.length / 2) : BRUSHES.length;
+    const { step, max } = shelfLayout(controls ? Math.min(area.w, controls.w) : area.w, size, count);
+    // Re-anchor only a live detail. While browsing, leave the next brush
+    // peeking in when a display that fitted the whole row becomes narrow.
+    const anchor = this.detail ? this.kind : this.initial;
+    this.shelf.layout(max, anchor.id === BRUSHES[BRUSHES.length - 1].id ? max : 0);
     if (!this.detail && this.shelf.step(ui.t * 1000)) ui.wantsFrame = true;
     const offset = max / 2 - this.shelf.offset;
     const t = this.detail?.ready && !this.returning ? 1 : 0;
@@ -132,7 +141,12 @@ export class BrushEditor {
     const shade = dark[0] * (1 - open);
     ui.rect('handle.bg', { x: 0, y: 0, w: ui.width, h: ui.height }, 0, { fill: [shade, shade, shade, reveal] });
     this.detail?.glow(open);
-    const bottom = area.y + (area.h + size) / 2 - 24;
+    const position = (kind: BrushKind) => {
+      const index = BRUSHES.indexOf(kind);
+      const pane = controls && index >= count ? controls : area;
+      return { x: pane.x + pane.w / 2 + offset + step * (index % count + 0.5 - count / 2),
+        bottom: pane.y + (pane.h + size) / 2 - 24 };
+    };
     const height = (kind: BrushKind) => size * (kind.id === 'xiaokai' ? 0.82 : kind.id === 'zhongkai' ? 0.92 : kind.id === 'dou' ? 0.79 : 1);
     // Every item and the space between them start the same drag. In particular
     // an initial press interrupts a fling even if the pointer never moves.
@@ -160,7 +174,7 @@ export class BrushEditor {
     if (open < 1) for (const b of BRUSHES) {
       const id = 'handle.item.' + b.id;
       const selected = this.detail && b.id === this.kind.id;
-      const x = cx + offset + position(b);
+      const { x, bottom } = position(b);
       const version = brushPicture(b.id);
       const sprite = version?.picture ? ui.sprites.image(id + '.' + version.version, version.picture.gallery) : image(ui, 'gallery-' + b.id);
       const hover = ui.spring(id + '.lift', !this.detail && ui.hover === id ? 1 : 0);
@@ -191,8 +205,10 @@ export class BrushEditor {
         },
       });
     }
-    if (this.detail) this.detail.build(open, cx + offset + position(this.kind), bottom, originHeight, this.returning);
-    else if (reveal < 1) {
+    if (this.detail) {
+      const { x, bottom } = position(this.kind);
+      this.detail.build(open, x, bottom, originHeight, this.returning, brushDetail(area, controls));
+    } else if (reveal < 1) {
       ui.region({ id: 'handle.enter', x: 0, y: 0, w: ui.width, h: ui.height, onWheel: () => true });
     } else {
       action(ui, 'close', area.x + 34, area.y + 34, 'close', () => this.cancel());
@@ -207,6 +223,7 @@ class BrushDetail {
   private photo: HTMLCanvasElement | null = null;
   private tint: number[] | null = null;
   private view = camera();
+  private lower = 0;
   private flight?: { start: View; end: View; began: number };
   private tab = 0;
   private reading = true;
@@ -390,12 +407,15 @@ class BrushDetail {
     else this.ui.wantsFrame = true;
   }
 
-  build(open: number, x: number, bottom: number, h: number, returning: boolean) {
+  build(open: number, x: number, bottom: number, h: number, returning: boolean, panes: { preview: Rect; controls?: Rect }) {
     const ui = this.ui;
-    const W = ui.width, H = ui.height, area = clearArea(W, H);
-    const cx = area.x + area.w / 2, top = area.y + 34, cy = area.y + area.h - 40;
+    const { preview: area, controls } = panes;
+    const W = ui.width, H = ui.height;
+    const cx = area.x + area.w / 2, top = area.y + 34;
+    const cy = controls ? controls.y + controls.h / 2 + 24 : area.y + area.h - 40;
+    const viewport = controls ? area.h : H;
     const busy = this.reading || this.saving || !this.model;
-    const usable = Math.max(0.12, (area.h - 196) / H);
+    const usable = Math.max(0.12, (area.h - (controls ? 76 : 196)) / Math.max(1, viewport));
     const lower = this.model?.minimum(usable) ?? 0.2;
     if (returning && this.dirty && this.initial && this.model) {
       if (this.initial.photo !== this.photo) this.setPhoto(this.initial.photo, this.initial.tint);
@@ -404,18 +424,21 @@ class BrushDetail {
       this.dirty = false;
     }
     if (this.model && open > 0 && W > 0 && H > 0) {
+      if (this.view.zoom <= this.lower) this.view.zoom = lower;
+      if (this.flight && this.flight.end.zoom <= this.lower) this.flight.end.zoom = lower;
+      this.lower = lower;
       if (!returning) this.stepCamera();
       this.view.zoom = clamp(this.view.zoom, lower, 2);
       // Roll the narrow surface around the optical centre. A single target
       // covers the screen diagonal during a turn, even in landscape.
-      const center = area.y + area.h / 2 - 38;
-      const width = Math.ceil(H * 0.27);
-      const length = Math.ceil(Math.hypot(W, 2 * Math.max(center, H - center)));
+      const center = area.y + area.h / 2 + (controls ? 22 : -38);
+      const width = Math.ceil(viewport * 0.27);
+      const length = Math.ceil(controls ? Math.hypot(area.w, area.h + 44) : Math.hypot(W, 2 * Math.max(center, H - center)));
       const pixels = Math.max(1, Math.round(width * ui.gfx.dpr)), lines = Math.max(1, Math.round(length * ui.gfx.dpr));
       const rotation = slerp(upright, this.view.rotation, open);
       const pose = {
-        rotation, zoom: this.view.zoom, roll: stripAngle(rotation), stripScale: H / length, usable,
-        availableWidth: Math.max(0.01, (area.w - 32) / H), shelf: { height: h / H, progress: open },
+        rotation, zoom: this.view.zoom, roll: stripAngle(rotation), stripScale: viewport / length, usable,
+        availableWidth: Math.max(0.01, (area.w - 32) / viewport), shelf: { height: h / viewport, progress: open },
       };
       const f = this.finish;
       const t = reducedMotion() ? 1 : clamp((ui.t - this.changed) / 0.19, 0, 1);
@@ -437,7 +460,9 @@ class BrushDetail {
       }
       const y = (bottom - h / 2) * (1 - open) + center * open;
       const rect = { x: x + (cx - x) * open - width / 2, y: y - length / 2, w: width, h: length };
+      if (controls) ui.pushClip({ ...area, x: area.x + (x - cx) * (1 - open), y: area.y + y - center });
       ui.op({ kind: 'texture', key: 'handle.mesh', rect, tex: this.preview.tex, texID: this.preview.id, style: { rotate: pose.roll } });
+      if (controls) ui.popClip();
       const end = (p: PEvent, cancelled = false) => {
         if (this.points.delete(p.e.pointerId)) this.pair = undefined;
         if (!this.points.size) this.turning = false;
@@ -488,12 +513,14 @@ class BrushDetail {
     if (this.message || busy) {
       const text = this.message || (this.saving ? '正在保存…' : '正在读取…');
       const w = Math.min(area.w - 16, ui.sprites.measure(text, SANS(14)).width + 32);
-      ui.rect('handle.note.bg', { x: cx - w / 2, y: cy - 132, w, h: 36 }, 18, { fill: control });
-      ui.text('handle.note', text, SANS(14), cx, cy - 124, light, { align: 'center', maxWidth: w - 16 });
+      const noteY = controls ? area.y + area.h - 56 : cy - 132;
+      ui.rect('handle.note.bg', { x: cx - w / 2, y: noteY, w, h: 36 }, 18, { fill: control });
+      ui.text('handle.note', text, SANS(14), cx, noteY + 8, light, { align: 'center', maxWidth: w - 16 });
     }
     if (!busy) {
-      action(ui, 'save', area.x + area.w - 34, top, 'check', () => void this.save(), 44, true);
-      this.tools(cx, cy + (1 - open) * 30, Math.min(312, area.w - 24), lower);
+      const bar = controls ?? area;
+      action(ui, 'save', bar.x + bar.w - 34, top, 'check', () => void this.save(), 44, true);
+      this.tools(bar.x + bar.w / 2, cy + (1 - open) * 30, Math.min(312, bar.w - 24), lower);
     }
     ui.popFx();
     if (returning || (this.ready && open < 0.35)) ui.region({ id: 'handle.transition', ...area });

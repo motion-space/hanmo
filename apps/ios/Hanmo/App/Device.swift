@@ -4,6 +4,9 @@ import SwiftUI
 enum Device {
     static let isPhone = UIDevice.current.userInterfaceIdiom == .phone
 
+    /// Minimum clearance on each side of the crease, on the desk and in the studio.
+    static let creaseGap: CGFloat = 22
+
     /// A phone screen as big as a small tablet's: the inside of an iPhone Duo, opened out.
     static func isBigPhoneScreen(_ screen: UIScreen?) -> Bool {
         guard isPhone, let screen else { return false }

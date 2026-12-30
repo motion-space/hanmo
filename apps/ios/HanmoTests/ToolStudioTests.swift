@@ -1,9 +1,92 @@
 import XCTest
 import UIKit
+import SwiftUI
 import simd
 @testable import Hanmo
 
 final class ToolStudioTests: XCTestCase {
+    func testStudioUsesTheWindowAndTheActiveFold() throws {
+        let wide = CGSize(width: 951, height: 669)
+        let tall = CGSize(width: 669, height: 951)
+        for size in [CGSize(width: 466, height: 678), wide, tall, CGSize(width: 320, height: 568)] {
+            let flat = StudioLayout(size: size)
+            XCTAssertNil(flat.secondary)
+            XCTAssertEqual(flat.primary, CGRect(origin: .zero, size: size))
+            let insets = EdgeInsets(top: 20, leading: 0, bottom: 16, trailing: 0)
+            XCTAssertEqual(flat.viewport(size: size, insets: insets).height, size.height + 36)
+        }
+        let book = StudioLayout(size: wide, fold: CGRect(x: 440, y: -20, width: 34, height: 720))
+        XCTAssertEqual(book.primary, CGRect(x: 0, y: 0, width: 435, height: 669))
+        XCTAssertEqual(try XCTUnwrap(book.secondary), CGRect(x: 479, y: 0, width: 472, height: 669))
+        XCTAssertEqual(book.bounds, CGRect(origin: .zero, size: wide))
+        XCTAssertEqual(book.editor(onPhone: true), book)
+
+        let bend = CGRect(x: 0, y: 421, width: 669, height: 44)
+        let laptop = StudioLayout(size: tall, fold: bend)
+        XCTAssertEqual(laptop.primary.maxY, bend.minY)
+        XCTAssertEqual(try XCTUnwrap(laptop.secondary).minY, bend.maxY)
+        let insets = EdgeInsets(top: 20, leading: 0, bottom: 16, trailing: 0)
+        XCTAssertEqual(laptop.viewport(size: tall, insets: insets), laptop.primary)
+    }
+
+    func testOpenDuoUsesTheShareLayoutOnlyForEditing() throws {
+        let shelf = StudioLayout(size: CGSize(width: 951, height: 669))
+        XCTAssertNil(shelf.secondary)
+        let detail = shelf.editor(onPhone: true)
+        let tools = try XCTUnwrap(detail.secondary)
+        XCTAssertEqual(tools.width, 951 * 0.36, accuracy: 0.01)
+        XCTAssertEqual(detail.primary.maxX, tools.minX)
+        XCTAssertEqual(detail.bounds, shelf.bounds)
+        XCTAssertEqual(shelf.editor(onPhone: false), shelf)
+        let tall = StudioLayout(size: CGSize(width: 669, height: 951))
+        XCTAssertEqual(tall.editor(onPhone: true), tall)
+    }
+
+    func testStudioKeepsTheControlsAwayFromCamerasAndPartialFolds() throws {
+        let size = CGSize(width: 466, height: 678)
+        let camera = CGRect(x: 422, y: 32, width: 32, height: 32)
+        let cover = StudioLayout(size: size, camera: camera)
+        XCTAssertEqual(cover.primary.maxX, camera.minX)
+        XCTAssertNil(cover.secondary)
+        let edge = CGRect(x: -8, y: 0, width: 44, height: 678)
+        let small = StudioLayout(size: size, fold: edge, camera: camera)
+        XCTAssertEqual(small.primary.minX, edge.maxX)
+        XCTAssertEqual(small.primary.maxX, camera.minX)
+        XCTAssertNil(small.secondary)
+        let flat = StudioLayout(size: size)
+        XCTAssertEqual(StudioLayout(size: size, fold: .zero), flat)
+        XCTAssertEqual(StudioLayout(size: size, fold: edge.offsetBy(dx: 500, dy: 0)), flat)
+    }
+
+    func testDividedShelfDoesNotReserveAnEmptyBrushSlot() {
+        for width in [320.0, 416, 452, 669] {
+            let size = CGSize(width: width, height: 610)
+            let stones = ToolRowLayout(size: size, brushes: 0, seals: 12)
+            let visible = ((width - stones.margin) / stones.sealWidth).truncatingRemainder(dividingBy: 1)
+            XCTAssertEqual(visible, 0.40, accuracy: 1e-6)
+            XCTAssertGreaterThanOrEqual(stones.sealWidth, stones.height * 0.46 * 0.5625)
+            let pens = ToolRowLayout(size: size, brushes: 4, seals: 0)
+            XCTAssertGreaterThanOrEqual(pens.brushWidth, 44)
+            XCTAssertGreaterThanOrEqual(pens.margin, 12)
+        }
+    }
+
+    @MainActor
+    func testChangingDisplaysRetainsTheCurrentFaceAndFit() {
+        let orbit = ToolOrbit()
+        orbit.camera.turn(dx: 80, dy: 140, twist: 0.8)
+        let rotation = orbit.camera.rotation
+        orbit.camera.zoom = 0.57
+        orbit.refit(from: 0.57, to: 0.51)
+        XCTAssertEqual(orbit.camera.zoom, 0.51)
+        orbit.refit(from: 0.51, to: 0.57)
+        XCTAssertEqual(orbit.camera.zoom, 0.57)
+        orbit.camera.zoom = 1.64
+        orbit.refit(from: 0.57, to: 0.51)
+        XCTAssertEqual(orbit.camera.zoom, 1.64)
+        XCTAssertEqual(orbit.camera.rotation.vector, rotation.vector)
+    }
+
     func testFlightMatchesTheSavedPortraitAndReturnsByTheShortArc() throws {
         let tools = BrushKind.presets.map(StudioItem.brush) + Seal.builtIn.map(StudioItem.seal)
         for item in tools {

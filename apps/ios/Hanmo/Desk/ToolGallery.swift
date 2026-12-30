@@ -31,6 +31,80 @@ struct DeskToolAnchor: PreferenceKey {
     }
 }
 
+/// Frames in the gallery's coordinate space. The system already takes the bars
+/// out of the proposal. Only a fold actually crossing this window divides it.
+struct StudioLayout: Equatable {
+    let primary: CGRect
+    let secondary: CGRect?
+    var bounds: CGRect { primary.union(secondary ?? .null) }
+
+    /// As in the trial and share pages, leave a short, wide display's full
+    /// height for the picture. The shelf still gets a single continuous row.
+    func editor(onPhone: Bool) -> Self {
+        guard secondary == nil, onPhone, primary.width >= 600, primary.width > primary.height else { return self }
+        let side = min(400, max(300, primary.width * 0.36))
+        let (tools, picture) = primary.divided(atDistance: side, from: .maxXEdge)
+        return Self(primary: picture, secondary: tools)
+    }
+
+    private init(primary: CGRect, secondary: CGRect) {
+        self.primary = primary
+        self.secondary = secondary
+    }
+
+    /// The normal close-up bleeds under the top and bottom system areas.
+    /// Keep a divided viewport within the preview side, including on a turn.
+    func viewport(size: CGSize, insets: EdgeInsets) -> CGRect {
+        guard primary.minY == 0, primary.maxY == size.height else { return primary }
+        return CGRect(x: primary.minX, y: primary.minY - insets.top, width: primary.width,
+                      height: primary.height + insets.top + insets.bottom)
+    }
+
+    init(_ geo: GeometryProxy) {
+        if #available(iOS 27.1, *) {
+            self.init(size: geo.size,
+                      fold: geo.reservedRegions(kind: .division).first?.frame,
+                      camera: geo.reservedRegions(kind: .occlusion).first?.frame)
+        } else {
+            self.init(size: geo.size)
+        }
+    }
+
+    init(size: CGSize, fold: CGRect? = nil, camera: CGRect? = nil) {
+        var area = CGRect(origin: .zero, size: size)
+        // An active camera may intrude on a custom button at either end of the bar.
+        if let camera, !area.intersection(camera).isEmpty {
+            let edges: [(CGRectEdge, CGFloat)] = [
+                (.minXEdge, camera.maxX), (.maxXEdge, size.width - camera.minX),
+                (.minYEdge, camera.maxY), (.maxYEdge, size.height - camera.minY)
+            ]
+            if let (edge, depth) = edges.min(by: { $0.1 < $1.1 }) {
+                area = area.divided(atDistance: depth, from: edge).remainder
+            }
+        }
+        guard let fold, !area.intersection(fold).isEmpty else {
+            primary = area
+            secondary = nil
+            return
+        }
+        let upright = fold.width > fold.height
+        let gap = max(Device.creaseGap, (upright ? fold.height : fold.width) / 2)
+        let before = area.divided(atDistance: max(0, (upright ? fold.midY - area.minY : fold.midX - area.minX) - gap),
+                                  from: upright ? .minYEdge : .minXEdge).slice
+        let after = area.divided(atDistance: max(0, (upright ? area.maxY - fold.midY : area.maxX - fold.midX) - gap),
+                                 from: upright ? .maxYEdge : .maxXEdge).slice
+        // In a resized window the fold may only graze an edge. Keep the two
+        // rows together if one side is too small for the editing controls.
+        if min(before.width, after.width) < 280 || min(before.height, after.height) < 240 {
+            primary = before.width * before.height >= after.width * after.height ? before : after
+            secondary = nil
+        } else {
+            primary = before
+            secondary = after
+        }
+    }
+}
+
 /// Count full objects at the current size. If the collection overflows,
 /// leave the leading part of the next stone visible, including the carving.
 /// Only the column spacing changes. The art keeps its original aspect.
@@ -39,13 +113,17 @@ struct ToolRowLayout {
 
     init(size: CGSize, brushes: Int, seals: Int) {
         let width = max(1, size.width)
-        height = max(100, min(size.height * 0.64, size.height - 136, width * 1.4))
+        // A row of seals on its own has no long brush to line up with.
+        height = brushes == 0 ? min(width, size.height)
+            : max(100, min(size.height * 0.64, size.height - 136, width * 1.4))
         let pad = max(12, min(44, width * 0.044))
-        sealWidth = max(68, height * 0.46 * 0.5625 + 12)
-        let count = CGFloat(max(1, brushes))
-        let normal = max(64, height * 0.20)
-        let row = normal * count + sealWidth * CGFloat(seals)
+        let stone = max(68, height * 0.46 * 0.5625 + (brushes == 0 ? 0 : 12))
+        let count = CGFloat(brushes)
+        let normal = seals == 0 ? max(64, min((width - 2 * pad) / max(1, count), height * 0.36))
+            : max(64, height * 0.20)
+        let row = normal * count + stone * CGFloat(seals)
         if row + 2 * pad <= width || seals == 0 {
+            sealWidth = stone
             margin = max(pad, (width - row) / 2)
             brushWidth = normal
             sealAnchor = 0.5
@@ -53,9 +131,11 @@ struct ToolRowLayout {
             // At the edge, 40% of the last cell shows. The image itself has
             // transparent margins, so about a third of the stone is visible.
             let visible: CGFloat = 0.40
-            let whole = max(0, min(CGFloat(seals - 1), ((width - pad - count * normal) / sealWidth - visible).rounded()))
+            let slots = (width - pad - count * normal) / stone - visible
+            let whole = max(0, min(CGFloat(seals - 1), slots.rounded(brushes == 0 ? .down : .toNearestOrAwayFromZero)))
+            sealWidth = brushes == 0 ? (width - pad) / (whole + visible) : stone
             margin = pad
-            brushWidth = max(48, (width - pad - (whole + visible) * sealWidth) / count)
+            brushWidth = brushes == 0 ? 0 : max(48, (width - pad - (whole + visible) * sealWidth) / count)
             // Entering from a seal should give the same cue around the selected seal.
             let after = (width / (2 * sealWidth) + 0.5 - visible).rounded()
             sealAnchor = min(1, max(0, (width - (after + visible) * sealWidth) / max(1, width - sealWidth)))
@@ -82,25 +162,30 @@ struct ToolGallery: View {
     }
 
     var body: some View {
-        ZStack {
-            Color(white: 0.055).ignoresSafeArea().opacity(onShelf ? 1 : 0)
-            collection
-                .allowsHitTesting(onShelf && selection == nil)
-                .accessibilityElement(children: .contain)
-                .accessibilityHidden(selection != nil)
-            if let tool = selection {
-                ToolEditor(kind: tool, origin: origin, space: space, onReady: {
-                    lifted = true
-                }, onExit: {
-                    lifted = false
-                    selection = nil
-                })
-                .accessibilityElement(children: .contain)
-                .accessibilityAddTraits(.isModal)
-                .transition(.identity)
+        GeometryReader { geo in
+            let layout = StudioLayout(geo)
+            ZStack(alignment: .topLeading) {
+                Color(white: 0.055).ignoresSafeArea().opacity(onShelf ? 1 : 0)
+                collection(layout)
+                    .allowsHitTesting(onShelf && selection == nil)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityHidden(selection != nil)
+                if let tool = selection {
+                    // Keep the editor mounted across folds. In particular, do not
+                    // restart a photo import or re-read the last saved finish.
+                    ToolEditor(kind: tool, layout: layout, origin: origin, onReady: {
+                        lifted = true
+                    }, onExit: {
+                        lifted = false
+                        selection = nil
+                    })
+                    .accessibilityElement(children: .contain)
+                    .accessibilityAddTraits(.isModal)
+                    .transition(.identity)
+                }
             }
+            .coordinateSpace(name: space)
         }
-        .coordinateSpace(name: space)
         .environment(\.colorScheme, .dark)
         .persistentSystemOverlays(.hidden)
     }
@@ -114,58 +199,70 @@ struct ToolGallery: View {
         }
     }
 
-    private var collection: some View {
-        GeometryReader { geo in
-            let brushes = BrushKind.presets
-            let seals = Seal.builtIn + shelf.made
-            let tools = brushes.map(StudioItem.brush) + seals.map(StudioItem.seal)
-            let row = ToolRowLayout(size: geo.size, brushes: brushes.count, seals: seals.count)
-            ZStack(alignment: .topLeading) {
-                ScrollViewReader { reader in
-                    ScrollView(.horizontal) {
-                        LazyHStack(alignment: .bottom, spacing: 0) {
-                            ForEach(tools) { item in
-                                portrait(item, height: row.height * item.displayHeight,
-                                         width: item.isSeal ? row.sealWidth : row.brushWidth)
-                                    .id(item.id)
-                            }
+    private func collection(_ layout: StudioLayout) -> some View {
+        let brushes = BrushKind.presets.map(StudioItem.brush)
+        let seals = (Seal.builtIn + shelf.made).map(StudioItem.seal)
+        let split = layout.secondary != nil
+        return ZStack(alignment: .topLeading) {
+            rack(brushes, split ? [] : seals, in: layout.primary, split: split)
+            if let other = layout.secondary {
+                rack([], seals, in: other, split: true)
+            }
+        }
+        .onAppear {
+            guard !onShelf else { return }
+            withAnimation(motion) { onShelf = true }
+        }
+    }
+
+    private func rack(_ brushes: [StudioItem], _ seals: [StudioItem], in area: CGRect, split: Bool) -> some View {
+        let row = ToolRowLayout(size: area.size, brushes: brushes.count, seals: seals.count)
+        let title: LocalizedStringKey = brushes.isEmpty ? "印章" : seals.isEmpty ? "毛笔" : "笔与印"
+        return ZStack(alignment: .top) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .bottom, spacing: 0) {
+                        ForEach(brushes + seals) { item in
+                            portrait(item, height: row.height * item.displayHeight,
+                                     width: item.isSeal ? row.sealWidth : row.brushWidth)
+                                .id(item.id)
                         }
-                        .padding(.horizontal, row.margin)
                     }
-                    .scrollClipDisabled()
-                    .scrollIndicators(.hidden)
-                    .scrollBounceBehavior(.basedOnSize)
-                    .scrollDisabled(selection != nil)
-                    .frame(height: row.height + 48)
-                    .frame(maxHeight: .infinity)
-                    .onAppear {
-                        guard !onShelf else { return }
-                        if initial.isSeal {
-                            reader.scrollTo(initial.id, anchor: UnitPoint(x: row.sealAnchor, y: 0.5))
-                        }
-                        withAnimation(motion) { onShelf = true }
-                    }
-                    .onChanged(of: geo.size) { _ in
-                        if let selection { reader.scrollTo(selection.id, anchor: .center) }
+                    .padding(.horizontal, row.margin)
+                }
+                .scrollClipDisabled(!split)
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDisabled(selection != nil)
+                .frame(height: row.height * (brushes.isEmpty ? 0.46 : 1) + 48)
+                .frame(maxHeight: .infinity)
+                .onChange(of: area, initial: true) { _, _ in
+                    let target = selection ?? initial
+                    guard target.isSeal ? !seals.isEmpty : !brushes.isEmpty else { return }
+                    if selection != nil || target.isSeal {
+                        reader.scrollTo(target.id, anchor: UnitPoint(x: target.isSeal ? row.sealAnchor : 0.5, y: 0.5))
                     }
                 }
-                HStack {
-                    Button(action: putAway) {
-                        Image(uiImage: IconStore.flat(.xmark, size: 22, scale: scale))
-                            .frame(width: 44, height: 44).contentShape(Circle())
-                    }
-                    .accessibilityLabel("关闭")
-                    .accessibilityIdentifier("studio.close")
-                    .accessibilityAction(.escape, putAway)
-                    Spacer()
-                    Text("笔与印").font(.system(size: 18, weight: .semibold, design: .serif))
-                    Spacer()
-                    Color.clear.frame(width: 44, height: 44)
+            }
+            Text(title).font(.system(size: 18, weight: .semibold, design: .serif))
+                .frame(height: 44).padding(.top, 8)
+                .opacity(onShelf ? 1 : 0)
+        }
+        .overlay(alignment: .topLeading) {
+            if !brushes.isEmpty {
+                Button(action: putAway) {
+                    Image(uiImage: IconStore.flat(.xmark, size: 22, scale: scale))
+                        .frame(width: 44, height: 44).contentShape(Circle())
                 }
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("studio.close")
+                .accessibilityAction(.escape, putAway)
                 .buttonStyle(.plain).padding(.horizontal, 16).padding(.top, 8)
                 .opacity(onShelf ? 1 : 0)
             }
         }
+        .frame(width: area.width, height: area.height)
+        .position(x: area.midX, y: area.midY)
     }
 
     @ObservedObject private var library = ToolPictures.shared

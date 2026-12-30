@@ -10,8 +10,8 @@ struct ToolEditor: View {
     private var home: ToolModel.Camera {
         kind.isSeal ? .init(pitch: 0.31, yaw: 0.56) : .init()
     }
+    let layout: StudioLayout
     let origin: CGRect
-    let space: Namespace.ID
     let onReady: () -> Void
     let onExit: () -> Void
     @State private var started = false
@@ -152,14 +152,19 @@ struct ToolEditor: View {
     /// The view and the finish have separate state. Looking at the back must never
     /// change the way the saved brush lies on its rest.
     private func content(_ geo: GeometryProxy) -> some View {
-        let fullHeight = max(1, geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom)
-        let top = geo.safeAreaInsets.top + 60
-        let bottom = geo.safeAreaInsets.bottom + 136
+        let panes = layout.editor(onPhone: Device.isPhone)
+        let preview = panes.primary
+        let controls = panes.secondary ?? preview
+        let separate = panes.secondary != nil
+        let frame = panes.viewport(size: geo.size, insets: geo.safeAreaInsets)
+        let fullHeight = max(1, frame.height)
+        let top = preview.minY - frame.minY + 60
+        let bottom = frame.maxY - preview.maxY + (separate ? 16 : 136)
         let usable = max(0.12, (fullHeight - top - bottom) / fullHeight)
         let lower = model?.minimum(usable) ?? 0.2
         let zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * (canInspect ? pinch ?? 1 : 1)))
         let shown = orbit.camera.framed(zoom, usable: usable, center: (fullHeight + top - bottom) / (2 * fullHeight),
-                                        width: (geo.size.width - 32) / fullHeight)
+                                        width: (frame.width - 32) / fullHeight)
         let reveal: CGFloat = model == nil && problem != nil ? 1 : progress
         return ZStack {
             LinearGradient(stops: [.init(color: .black, location: 0.24),
@@ -170,19 +175,18 @@ struct ToolEditor: View {
                 .animation(reduceMotion ? nil : .smooth(duration: 0.30), value: tint)
                 .opacity(reveal)
             if let model {
-                stage(model, shown, lower: lower)
-                    .ignoresSafeArea().disabled(!started || reading || saving || leaving)
+                stage(model, shown, in: frame, lower: lower)
+                    .disabled(!started || reading || saving || leaving)
             } else if problem != nil {
                 Button("重试") { Task { await prepare() } }
+                    .position(x: preview.midX, y: preview.midY)
             }
-            VStack(spacing: 0) {
+            ZStack {
                 HStack {
                     Button { leave() } label: { glyph(.chevronLeft) }
                         .accessibilityLabel("取消")
                         .accessibilityAction(.escape) { leave() }
                         .disabled(saving)
-                    Spacer()
-                    Text(kind.title).lineLimit(1).font(.system(size: 18, weight: .semibold, design: .serif))
                     Spacer()
                     Button(action: save) {
                         ZStack {
@@ -197,18 +201,30 @@ struct ToolEditor: View {
                     .disabled(model == nil || reading || saving)
                     .accessibilityLabel("完成")
                 }
-                .padding(.horizontal, 16).padding(.top, 8)
+                // The actions stay on the outer edges. Keep the title with
+                // the object, never over the fold between it and the controls.
+                .padding(.horizontal, 16)
+                .frame(width: panes.bounds.width)
+                .overlay(alignment: .leading) {
+                    Text(kind.title).lineLimit(1).font(.system(size: 18, weight: .semibold, design: .serif))
+                        .padding(.horizontal, 68).frame(width: preview.width)
+                        .allowsHitTesting(false)
+                }
                 .offset(y: reduceMotion ? 0 : -12 * (1 - reveal))
-                Spacer(minLength: 4)
-                if let problem {
-                    Text(problem).font(.footnote).multilineTextAlignment(.center)
-                        .padding(12).background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 16))
-                        .padding(.horizontal, 16).padding(.bottom, 8)
+                .position(x: panes.bounds.midX, y: preview.minY + 30)
+                VStack(spacing: 0) {
+                    if let problem {
+                        Text(problem).font(.footnote).multilineTextAlignment(.center)
+                            .padding(12).background(Color(white: 0.18), in: RoundedRectangle(cornerRadius: 16))
+                            .padding(.horizontal, 16).padding(.bottom, 8)
+                    }
+                    if model != nil {
+                        tools(zoom, lower: lower).disabled(reading || saving).padding(.bottom, 12)
+                            .offset(y: reduceMotion ? 0 : 30 * (1 - reveal))
+                    }
                 }
-                if model != nil {
-                    tools(zoom, lower: lower).disabled(reading || saving).padding(.bottom, 12)
-                        .offset(y: reduceMotion ? 0 : 30 * (1 - reveal))
-                }
+                .frame(width: controls.width, height: controls.height, alignment: separate ? .center : .bottom)
+                .position(x: controls.midX, y: controls.midY)
             }
             .buttonStyle(.plain)
             .opacity(reveal)
@@ -232,42 +248,46 @@ struct ToolEditor: View {
                 orbit.camera.zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * move.magnification))
             })
         .onChanged(of: pinch != nil) { if $0 { orbit.stop() } }
+        .onChange(of: lower) { old, new in
+            orbit.refit(from: old, to: new)
+        }
     }
 
-    private func stage(_ model: ToolModel, _ cameraNow: ToolModel.Camera, lower: CGFloat) -> some View {
-        GeometryReader { geo in
-            let height = geo.size.height
-            let region = geo.frame(in: .named(space))
-            let source = ToolModel.Source(center: (origin.midY - region.minY) / max(1, height),
-                                          height: origin.height / max(1, height))
-            let amount = reduceMotion ? 1 : progress
-            let pose = ToolModel.Pose(finish: finish, photo: wrap?.texture, camera: cameraNow,
-                                      source: source, progress: amount)
-            ToolViewport(model: model, pose: pose, size: geo.size, revision: revision, onReady: begin)
-                .frame(width: geo.size.width, height: height)
-                .offset(x: (origin.midX - region.midX) * (1 - amount))
-                .opacity(reduceMotion ? progress : 1)
-                .overlay {
-                    TurnSurface(turning: $turning, began: orbit.stop) { delta, twist in
-                        guard canInspect, !pulling, pinch == nil || twist != 0 else { return }
-                        orbit.camera.turn(dx: delta.x, dy: delta.y, twist: twist)
-                    }
+    /// Move the whole viewport between the rack and the inspection area. A seal
+    /// can start in the other half of the display, outside the Metal surface.
+    private func stage(_ model: ToolModel, _ cameraNow: ToolModel.Camera, in frame: CGRect, lower: CGFloat) -> some View {
+        let amount = reduceMotion ? 1 : progress
+        let source = ToolModel.Source(center: 0.5, height: origin.height / max(1, frame.height))
+        let pose = ToolModel.Pose(finish: finish, photo: wrap?.texture, camera: cameraNow,
+                                  source: source, progress: amount)
+        return ToolViewport(model: model, pose: pose, size: frame.size, revision: revision, onReady: begin)
+            .frame(width: frame.width, height: frame.height)
+            .clipped()
+            .position(x: frame.midX + (origin.midX - frame.midX) * (1 - amount),
+                      y: frame.midY + (origin.midY - frame.midY) * (1 - amount))
+            .opacity(reduceMotion ? progress : 1)
+            .overlay {
+                // In the laptop pose the free space around the controls works
+                // like a trackpad. Do not make the user reach over the fold.
+                TurnSurface(turning: $turning, began: orbit.stop) { delta, twist in
+                    guard canInspect, !pulling, pinch == nil || twist != 0 else { return }
+                    orbit.camera.turn(dx: delta.x, dy: delta.y, twist: twist)
                 }
-                .onTapGesture(count: 2) { changeView(lower) }
-                .accessibilityElement()
-                .accessibilityLabel(Text(kind.title))
-                .accessibilityValue(Text(verbatim: "\(Int((cameraNow.zoom * 100).rounded()))%"))
-                .accessibilityAdjustableAction { way in
-                    orbit.stop()
-                    orbit.camera.turn(dx: way == .increment ? 12.5 * .pi : -12.5 * .pi, dy: 0)
-                }
-                .accessibilityAction(named: kind.isSeal ? "印钮" : "查看笔尖") {
-                    aim(.init(zoom: cameraNow.zoom, pitch: .pi / 2, yaw: 0))
-                }
-                .accessibilityAction(named: kind.isSeal ? "印面" : "查看笔尾") {
-                    aim(.init(zoom: cameraNow.zoom, pitch: -.pi / 2, yaw: 0))
-                }
-        }
+            }
+            .onTapGesture(count: 2) { changeView(lower) }
+            .accessibilityElement()
+            .accessibilityLabel(Text(kind.title))
+            .accessibilityValue(Text(verbatim: "\(Int((cameraNow.zoom * 100).rounded()))%"))
+            .accessibilityAdjustableAction { way in
+                orbit.stop()
+                orbit.camera.turn(dx: way == .increment ? 12.5 * .pi : -12.5 * .pi, dy: 0)
+            }
+            .accessibilityAction(named: kind.isSeal ? "印钮" : "查看笔尖") {
+                aim(.init(zoom: cameraNow.zoom, pitch: .pi / 2, yaw: 0))
+            }
+            .accessibilityAction(named: kind.isSeal ? "印面" : "查看笔尾") {
+                aim(.init(zoom: cameraNow.zoom, pitch: -.pi / 2, yaw: 0))
+            }
     }
 
     private func aim(_ target: ToolModel.Camera) {
