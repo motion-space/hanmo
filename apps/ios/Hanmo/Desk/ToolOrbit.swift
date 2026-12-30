@@ -10,6 +10,9 @@ extension ToolModel {
         var usable: CGFloat
         var center: CGFloat
         var availableWidth: CGFloat = 2
+        /// Distance to the interior pane edge, in viewport heights.
+        enum Edge: Equatable { case bottom, right(CGFloat) }
+        var edge: Edge?
 
         init(zoom: CGFloat = 1, pitch: CGFloat = 0.52, usable: CGFloat = 0.70,
              center: CGFloat = 0.5, yaw: CGFloat = -0.18) {
@@ -27,12 +30,13 @@ extension ToolModel {
             rotation = (simd_quatd(angle: angle, axis: axis / angle) * rotation).normalized
         }
 
-        func framed(_ zoom: CGFloat, usable: CGFloat, center: CGFloat, width: CGFloat) -> Self {
+        func framed(_ zoom: CGFloat, usable: CGFloat, center: CGFloat, width: CGFloat, edge: Edge? = nil) -> Self {
             var lens = self
             lens.zoom = zoom
             lens.usable = usable
             lens.center = center
             lens.availableWidth = max(0.01, width)
+            lens.edge = edge
             return lens
         }
 
@@ -72,6 +76,15 @@ final class ToolOrbit {
         guard old != new else { return }
         if link != nil, end.zoom <= old { end.zoom = new }
         if camera.zoom <= old { camera.zoom = new }
+    }
+
+    /// Follow a change of display only while still at the default angle.
+    func reorient(from old: ToolModel.Camera, to new: ToolModel.Camera) {
+        if link != nil {
+            if end == old { move(to: new, animated: true) }
+        } else if camera.rotation == old.rotation {
+            camera.rotation = new.rotation
+        }
     }
 
     func move(to goal: ToolModel.Camera, animated: Bool) {

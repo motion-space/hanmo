@@ -152,7 +152,8 @@ final class ToolModel {
             let close = min(1, (zoom - lower) / (1 - lower))
             // At the wide stop, fit a sideways tool between the left and right
             // edges as well. Release this correction when inspecting a detail.
-            let sideways = abs(c.rotation.act(SIMD3(1, 0, 0)).y)
+            let axis = c.rotation.act(SIMD3(1, 0, 0))
+            let sideways = abs(axis.y)
             let span = shape == nil ? hypot(sideways, 0.52) : min(1, sideways + 0.12)
             let fit = min(1, c.availableWidth / max(0.01, c.usable * span))
             let scale = framing(c.usable) * zoom * (fit + (1 - fit) * close)
@@ -161,9 +162,27 @@ final class ToolModel {
                                   rotation: c.rotation)
             }
             let middle = CGFloat(m.length + m.tip) * 0.5
+            let perspective = close * 0.72 / CGFloat(m.length)
+            if c.edge == .bottom {
+                // Centre the projected ends by moving the pivot towards the
+                // nearer end. Solve a/(1 + az) = b/(1 - bz) for the distances
+                // from the pivot to the tip and cap, where a + b is constant.
+                let half = CGFloat(m.length - m.tip) * 0.5
+                let depth = 2 * half * perspective * axis.z
+                let shift = half * depth / (1 + hypot(1, depth))
+                let near = half - abs(shift), radius = CGFloat(m.collar)
+                let w = 1 - (near * abs(axis.z) + radius) * perspective
+                let limit = 0.5 * w * min(c.usable / (near * abs(axis.x) + radius),
+                                          c.availableWidth / (near * sideways + radius))
+                // At 100% both ends must be visible. A deliberate pinch past
+                // that point can still magnify any part of the brush.
+                let fitted = min(scale * 0.315 / CGFloat(m.lip - m.tip), limit * max(1, zoom))
+                return Projection(center: c.center, scale: fitted, pivot: middle + shift,
+                                  perspective: perspective, rotation: c.rotation)
+            }
             return Projection(center: c.center, scale: scale * 0.315 / CGFloat(m.lip - m.tip),
                               pivot: middle + (CGFloat(m.lip) - middle) * close,
-                              perspective: close * 0.72 / CGFloat(m.length), rotation: c.rotation)
+                              perspective: perspective, rotation: c.rotation)
         }
         let end = optics(camera)
         guard let source, progress < 1 else { return end }
@@ -213,10 +232,20 @@ final class ToolModel {
         let roll = pose.stripScale == nil ? 0 : Float(lens.roll)
         let rotation = output == .editor ? SIMD4<Float>(lens.rotation.vector) : SIMD4<Float>(0, 0, 0, 1)
         let shaft = shape?.shaft ?? 0, radius = shape?.radius ?? 1
+        // This plane is in eye coordinates, before the strip is rolled. Fade
+        // only into an interior boundary, never into a physical screen edge.
+        var edge = SIMD2<Float>.zero
+        if output == .editor {
+            switch camera.edge {
+            case .bottom: edge.x = Float(lens.scale / max(0.01, 1 - lens.center))
+            case .right(let distance): edge.y = Float(lens.scale / max(0.01, distance))
+            case nil: break
+            }
+        }
         var uniforms = Uniforms(frame: frame, rotation: rotation,
                                 turn: SIMD4(cos(roll), sin(roll), shaft, 1 / (2 * .pi * radius)),
                                 optics: SIMD4(output == .editor ? Float(lens.pivot) : 0,
-                                              output == .editor ? Float(lens.perspective) : 0, 0, 0),
+                                              output == .editor ? Float(lens.perspective) : 0, edge.x, edge.y),
                                 pattern: pattern(pose),
                                 surface: SIMD4(pose.finish.material.shaderID, faceWidth,
                                                previous?.finish.material.shaderID ?? 0, previous == nil ? 1 : Float(blend)),

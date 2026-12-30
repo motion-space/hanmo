@@ -12,7 +12,7 @@ struct BrushUniforms {
     float4 frame;     // clip scale, optical centre, upright or on the tray
     float4 rotation;  // unit quaternion in camera coordinates
     float4 turn;      // strip cos, sin, shaft start, reciprocal circumference
-    float4 optics;    // pivot along the shaft, reciprocal camera distance
+    float4 optics;    // pivot, reciprocal camera distance, pane edge in eye space
     float4 pattern;   // scale, shift, aspect, has image
     float4 surface;   // finish, face width, previous finish, interpolation
     float4 previousPattern;
@@ -23,6 +23,7 @@ struct BrushPoint {
     float3 normal [[centroid_perspective]];
     float2 uv [[centroid_perspective]];
     float along;
+    float edge [[center_no_perspective]];
     int part [[flat]];
 };
 
@@ -37,7 +38,7 @@ vertex BrushPoint brushModelVertex(uint id [[vertex_id]], const device BrushVert
     float2 xy = u.frame.w == 0 ? float2(at.x * u.frame.x, u.frame.z * w - at.y * u.frame.y)
                                : float2(p.x * u.frame.x - 1.0, p.y * u.frame.y);
     float3 n = turnTool(float3(v.normal.xyz), u.rotation);
-    return {float4(xy, 0.5 * w - eye.z / 2048.0, w), n, float2(v.uv), p.x, v.position.w};
+    return {float4(xy, 0.5 * w - eye.z / 2048.0, w), n, float2(v.uv), p.x, dot(eye.xy, u.optics.zw) / w, v.position.w};
 }
 
 fragment float4 brushModelFragment(BrushPoint p [[stage_in]], constant BrushUniforms &u [[buffer(1)]],
@@ -59,7 +60,7 @@ fragment float4 brushModelFragment(BrushPoint p [[stage_in]], constant BrushUnif
             old = previous.sample(tile, wrapPhoto(local, u.previousPattern));
         result = mix(brushFinish(p.part, normal, local, base, int(u.surface.z), old), result, u.surface.w);
     }
-    return float4(result, 1);
+    return studioColor(result, p.edge);
 }
 
 // The seal uses the Blender mesh already used by SealStoneView. Its axis is Z,
@@ -70,6 +71,7 @@ struct StonePoint {
     float3 stone;
     float2 uv;
     float3 view;
+    float edge [[center_no_perspective]];
 };
 
 vertex StonePoint studioStoneVertex(uint id [[vertex_id]], const device StoneVertex *vertices [[buffer(0)]],
@@ -85,7 +87,7 @@ vertex StonePoint studioStoneVertex(uint id [[vertex_id]], const device StoneVer
     } else if (u.frame.w == 2.0) {
         clip = float4(float2(v.uv) * float2(2, -2) + float2(-1, 1), 0.5, 1);
     }
-    return {clip, p, v.uv, eye};
+    return {clip, p, v.uv, eye, dot(eye.yx, u.optics.zw) / w};
 }
 
 static float3 stoneFinish(float z, float3 shade, float2 local, float3 base, int finish, float4 photo) {
@@ -111,9 +113,9 @@ fragment float4 studioStoneFragment(StonePoint p [[stage_in]], constant BrushUni
         float2 at = pos.xy / float2(width, -1) + 0.5;
         float high = mask.sample(once, at).r;
         float edge = mask.sample(once, at + 0.002).r - high;
-        return float4(mix(base * 0.46, float3(0.75, 0.16, 0.09), high) + 0.23 * edge, 1);
+        return studioColor(mix(base * 0.46, float3(0.75, 0.16, 0.09), high) + 0.23 * edge, p.edge);
     }
-    if (pos.z < 0.028) return float4(base, 1);
+    if (pos.z < 0.028) return studioColor(base, p.edge);
     // A continuous wrap around the bevels. Never print on the foot or the carved lion.
     float2 xy = pos.xy / float2(width, 1);
     float around = atan2(xy.x, -xy.y) / (2 * M_PI_F);
@@ -130,5 +132,5 @@ fragment float4 studioStoneFragment(StonePoint p [[stage_in]], constant BrushUni
             old = previous.sample(tile, wrapPhoto(local, u.previousPattern));
         decorated = mix(stoneFinish(pos.z, shade, local, base, int(u.surface.z), old), decorated, u.surface.w);
     }
-    return float4(mix(base, decorated, smoothstep(0.028, 0.045, pos.z)), 1);
+    return studioColor(mix(base, decorated, smoothstep(0.028, 0.045, pos.z)), p.edge);
 }

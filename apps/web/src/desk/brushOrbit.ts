@@ -18,7 +18,10 @@ function rotate([x, y, z, w]: Rotation, a: number, b: number, c: number): Rotati
     s * w - k * (a * x + b * y + c * z));
 }
 
-export const camera = (): View => ({ rotation: rotate(rotate(upright, 0.18, 0, 0), 0, 0.52, 0), zoom: 1 });
+export function camera(inclination = 0): View {
+  const angle = rotate(rotate(upright, 0.18, 0, 0), 0, 0.52, 0);
+  return { rotation: inclination ? rotate(angle, 0, 0, inclination) : angle, zoom: 1 };
+}
 
 export const turn = (q: Rotation, dx: number, dy: number, twist = 0) => rotate(q, -dx / 100, dy / 100, -twist);
 
@@ -42,6 +45,20 @@ export function toward(start: View, end: View, fraction: number): View {
 }
 
 export const sideways = ([x, y, z, w]: Rotation) => 2 * (x * y + w * z);
+
+// The two half-lengths project equally about this pivot, even with the
+// handle pointed towards the viewer. Keep the nearer end's radius inside
+// the available height and width, as in ToolModel.projection.
+export function aboveFold(rotation: Rotation, half: number, radius: number, perspective: number, height: number, width: number) {
+  const [x, y, z, w] = rotation;
+  const down = 1 - 2 * (y * y + z * z), depthAxis = 2 * (x * z - w * y);
+  const depth = 2 * half * perspective * depthAxis;
+  const shift = half * depth / (1 + Math.hypot(1, depth));
+  const near = half - Math.abs(shift);
+  const limit = 0.5 * (1 - (near * Math.abs(depthAxis) + radius) * perspective) *
+    Math.min(height / (near * Math.abs(down) + radius), width / (near * Math.abs(sideways(rotation)) + radius));
+  return { shift, limit };
+}
 
 export function stripAngle(q: Rotation) {
   return -Math.atan2(sideways(q), 1 - 2 * (q[1] ** 2 + q[2] ** 2));

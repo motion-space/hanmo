@@ -223,6 +223,7 @@ class BrushDetail {
   private photo: HTMLCanvasElement | null = null;
   private tint: number[] | null = null;
   private view = camera();
+  private inclination = 0;
   private lower = 0;
   private flight?: { start: View; end: View; began: number };
   private tab = 0;
@@ -384,7 +385,7 @@ class BrushDetail {
   }
 
   private changeView(lower: number) {
-    this.aim((this.flight?.end ?? this.view).zoom <= lower ? camera() : { rotation: upright, zoom: lower });
+    this.aim((this.flight?.end ?? this.view).zoom <= lower ? camera(this.inclination) : { rotation: upright, zoom: lower });
   }
 
   private aim(goal: View) {
@@ -414,8 +415,19 @@ class BrushDetail {
     const cx = area.x + area.w / 2, top = area.y + 34;
     const cy = controls ? controls.y + controls.h / 2 + 24 : area.y + area.h - 40;
     const viewport = controls ? area.h : H;
+    const stacked = !!controls && controls.y >= area.y + area.h;
+    const pictureWidth = Math.max(1, area.w - 32), pictureHeight = Math.max(1, area.h - (controls ? 76 : 196));
+    const angle = stacked ? Math.atan2(pictureWidth, pictureHeight) : 0;
+    if (angle !== this.inclination) {
+      const target = this.flight?.end ?? this.view;
+      if (camera(this.inclination).rotation.every((n, i) => n === target.rotation[i])) {
+        if (this.flight) this.aim(camera(angle));
+        else this.view.rotation = camera(angle).rotation;
+      }
+      this.inclination = angle;
+    }
     const busy = this.reading || this.saving || !this.model;
-    const usable = Math.max(0.12, (area.h - (controls ? 76 : 196)) / Math.max(1, viewport));
+    const usable = Math.max(0.12, pictureHeight / Math.max(1, viewport));
     const lower = this.model?.minimum(usable) ?? 0.2;
     if (returning && this.dirty && this.initial && this.model) {
       if (this.initial.photo !== this.photo) this.setPhoto(this.initial.photo, this.initial.tint);
@@ -438,13 +450,17 @@ class BrushDetail {
       const rotation = slerp(upright, this.view.rotation, open);
       const pose = {
         rotation, zoom: this.view.zoom, roll: stripAngle(rotation), stripScale: viewport / length, usable,
-        availableWidth: Math.max(0.01, (area.w - 32) / viewport), shelf: { height: h / viewport, progress: open },
+        availableWidth: Math.max(0.01, pictureWidth / viewport),
+        shelf: { height: h / viewport, progress: open, goal: this.view.rotation },
+        bottom: stacked ? (area.y + area.h - center) / viewport : 0,
+        right: controls && !stacked ? area.w / (2 * viewport) : 0,
       };
       const f = this.finish;
       const t = reducedMotion() ? 1 : clamp((ui.t - this.changed) / 0.19, 0, 1);
       const blend = t * t * (3 - 2 * t);
       if (blend < 1) ui.wantsFrame = true;
-      const sig = [pixels, lines, blend, usable, pose.availableWidth, pose.stripScale, open, h, this.view.zoom, ...rotation, f.zoom, f.shift, f.material].join('|');
+      const sig = [pixels, lines, blend, usable, pose.availableWidth, pose.stripScale, pose.bottom, pose.right,
+        open, h, this.view.zoom, ...rotation, f.zoom, f.shift, f.material].join('|');
       if (this.preview?.sig !== sig) {
         try {
           const tex = this.model.draw(f, pose, pixels, lines, blend);
@@ -536,7 +552,7 @@ class BrushDetail {
     ui.rect('handle.camera', { x: buttons, y: cy - 26, w: 109, h: 52 }, 26, { fill: control });
     action(ui, 'whole', buttons + 32, cy, Math.round(this.view.zoom * 100) + '%', () => this.changeView(lower), 56);
     ui.rect('handle.divider', { x: buttons + 60, y: cy - 8, w: 1, h: 16 }, 0, { fill: alpha(light, 0.15) });
-    action(ui, 'reset', buttons + 83, cy, 'restore', () => this.aim(camera()));
+    action(ui, 'reset', buttons + 83, cy, 'restore', () => this.aim(camera(this.inclination)));
     const at = reducedMotion() ? this.tab : ui.spring('handle.active', this.tab, { stiffness: 640, damping: 46 });
     ui.rect('handle.focus', { x: x + 4 + at * step, y: cy - 22, w: step, h: 44 }, 22, { fill: alpha(light, 0.16) });
     tabs.forEach((name, i) => {

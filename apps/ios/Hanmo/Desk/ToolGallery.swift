@@ -37,6 +37,25 @@ struct StudioLayout: Equatable {
     let primary: CGRect
     let secondary: CGRect?
     var bounds: CGRect { primary.union(secondary ?? .null) }
+    var stacked: Bool { secondary.map { $0.minY >= primary.maxY } ?? false }
+
+    /// One clear rectangle for the default direction and the zoom stops.
+    var picture: CGRect {
+        let top: CGFloat = 60, bottom: CGFloat = secondary == nil ? 136 : 16
+        return CGRect(x: primary.minX + 16, y: primary.minY + top,
+                      width: max(1, primary.width - 32), height: max(1, primary.height - top - bottom))
+    }
+
+    /// In laptop position the useful long dimension is the diagonal above
+    /// the fold. Only opening and resetting the editor choose this angle.
+    func home(for item: StudioItem) -> ToolModel.Camera {
+        if item.isSeal { return .init(pitch: 0.31, yaw: 0.56) }
+        var pose = ToolModel.Camera()
+        if stacked {
+            pose.turn(dx: 0, dy: 0, twist: -atan2(picture.width, picture.height))
+        }
+        return pose
+    }
 
     /// As in the trial and share pages, leave a short, wide display's full
     /// height for the picture. The shelf still gets a single continuous row.

@@ -7,9 +7,7 @@ struct ToolEditor: View {
     let kind: StudioItem
     @Namespace private var tabs
     @State private var section = Section.material
-    private var home: ToolModel.Camera {
-        kind.isSeal ? .init(pitch: 0.31, yaw: 0.56) : .init()
-    }
+    private var home: ToolModel.Camera { layout.home(for: kind) }
     let layout: StudioLayout
     let origin: CGRect
     let onReady: () -> Void
@@ -74,6 +72,7 @@ struct ToolEditor: View {
                 withAnimation(motion) { progress = 1 }
             }
         }
+        .onChange(of: home) { old, new in orbit.reorient(from: old, to: new) }
         .onDisappear {
             orbit.stop()
             if !pickingFile && !pickingPhoto { request?.cancel() }
@@ -158,13 +157,13 @@ struct ToolEditor: View {
         let separate = panes.secondary != nil
         let frame = panes.viewport(size: geo.size, insets: geo.safeAreaInsets)
         let fullHeight = max(1, frame.height)
-        let top = preview.minY - frame.minY + 60
-        let bottom = frame.maxY - preview.maxY + (separate ? 16 : 136)
-        let usable = max(0.12, (fullHeight - top - bottom) / fullHeight)
+        let picture = panes.picture
+        let usable = max(0.12, picture.height / fullHeight)
         let lower = model?.minimum(usable) ?? 0.2
         let zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * (canInspect ? pinch ?? 1 : 1)))
-        let shown = orbit.camera.framed(zoom, usable: usable, center: (fullHeight + top - bottom) / (2 * fullHeight),
-                                        width: (frame.width - 32) / fullHeight)
+        let edge: ToolModel.Camera.Edge? = separate ? (panes.stacked ? .bottom : .right(frame.width / (2 * fullHeight))) : nil
+        let shown = orbit.camera.framed(zoom, usable: usable, center: (picture.midY - frame.minY) / fullHeight,
+                                        width: picture.width / fullHeight, edge: edge)
         let reveal: CGFloat = model == nil && problem != nil ? 1 : progress
         return ZStack {
             LinearGradient(stops: [.init(color: .black, location: 0.24),

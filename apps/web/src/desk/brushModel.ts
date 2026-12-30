@@ -4,7 +4,7 @@ import { formats, maxTextureSize, Program, Target, type GL } from '@hanmo/render
 import finishShader from '../../../ios/Hanmo/Shaders/BrushFinish.h?raw';
 import { host } from '../host';
 import { materials, type Finish } from './brushFinish';
-import { sideways, upright, type View } from './brushOrbit';
+import { aboveFold, sideways, upright, type Rotation, type View } from './brushOrbit';
 
 const vertex = `#version 300 es
 #define BRUSH_VERTEX
@@ -17,6 +17,8 @@ layout(location=2) in vec2 texCoord;
 uniform vec4 frame;
 uniform vec4 turn;
 uniform vec4 rotation;
+uniform vec2 paneEdge;
+out float edge;
 centroid out vec3 n;
 centroid out vec2 uv;
 out float along;
@@ -24,6 +26,7 @@ flat out int part;
 void main() {
   vec3 p = position.xyz / vec3(80, 1600, 1600);
   vec3 eye = turnTool(vec3(p.x - frame.z, p.yz), rotation);
+  edge = dot(eye.xy, paneEdge);
   vec2 at = mat2(turn.x, -turn.y, turn.y, turn.x) * eye.yx;
   float w = 1.0 - eye.z * frame.w;
   // Texture row zero is the top. WebGL's clip depth runs from -w to w.
@@ -44,6 +47,7 @@ ${finishShader}
 centroid in vec3 n;
 centroid in vec2 uv;
 in float along;
+in float edge;
 flat in int part;
 uniform int material;
 uniform vec4 pattern;
@@ -68,7 +72,7 @@ void main() {
     if (part == 1 && previousPattern.w > 0.0) from = texture(previous, wrapPhoto(local, previousPattern));
     result = mix(brushFinish(part, normal, local, base, previousMaterial, from), result, blend);
   }
-  color = vec4(result, 1);
+  color = studioColor(result, edge * gl_FragCoord.w);
 }`;
 
 export interface Camera extends View {
@@ -76,7 +80,9 @@ export interface Camera extends View {
   stripScale: number;
   availableWidth: number;
   usable: number;
-  shelf?: { height: number; progress: number };
+  shelf?: { height: number; progress: number; goal: Rotation };
+  bottom?: number;
+  right?: number;
 }
 
 // Resolve the narrow strip only, not the full desk. Use a sample count supported
@@ -252,10 +258,19 @@ export class BrushModel {
     const start = (1 - travel) * (camera.shelf?.height ?? 0) * this.scale(0.99) * this.minimum(0.99);
     const span = Math.min(1, Math.abs(sideways(camera.rotation)) + 0.12);
     const fit = Math.min(1, camera.availableWidth / (camera.usable * span));
-    const end = travel * this.scale(camera.usable) * zoom * (fit + (1 - fit) * close);
     const middle = (this.length + this.tip) / 2;
-    const pivot = middle + (this.lip - middle) * close * end / (start + end);
-    const pixels = target.height * camera.stripScale * (start + end);
+    const perspective = close * 0.72 / this.length;
+    let scale = this.scale(camera.usable) * zoom * (fit + (1 - fit) * close);
+    let shift = (this.lip - middle) * close;
+    if (camera.bottom) {
+      const bounds = aboveFold(camera.shelf?.goal ?? camera.rotation, (this.length - this.tip) / 2,
+        this.collar, perspective, camera.usable, camera.availableWidth);
+      shift = bounds.shift;
+      scale = Math.min(scale, bounds.limit * Math.max(1, zoom));
+    }
+    const end = travel * scale, projected = start + end;
+    const pivot = middle + shift * end / projected;
+    const pixels = target.height * camera.stripScale * projected;
     gl.bindFramebuffer(gl.FRAMEBUFFER, surface.fbo);
     gl.disable(gl.SCISSOR_TEST);
     gl.clearColor(0, 0, 0, 0);
@@ -266,7 +281,8 @@ export class BrushModel {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.bindVertexArray(this.vao);
     const old = this.before;
-    this.program.use().f4('frame', [2 * pixels / target.width, 2 * pixels / target.height, pivot, travel * close * 0.72 / this.length])
+    this.program.use().f4('frame', [2 * pixels / target.width, 2 * pixels / target.height, pivot, travel * perspective])
+      .f2('paneEdge', camera.bottom ? projected / camera.bottom : 0, camera.right ? projected / camera.right : 0)
       .f4('turn', [Math.cos(camera.roll), Math.sin(camera.roll), this.start, 1 / (2 * Math.PI * this.radius)])
       .f4('rotation', camera.rotation)
       .f4('pattern', [f.zoom, f.shift, this.aspect, +!!this.texture]).i1('material', materials.indexOf(f.material))

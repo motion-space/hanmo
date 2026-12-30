@@ -5,6 +5,59 @@ import simd
 @testable import Hanmo
 
 final class ToolStudioTests: XCTestCase {
+    private let laptop = StudioLayout(size: CGSize(width: 669, height: 951),
+                                      fold: CGRect(x: 0, y: 453, width: 669, height: 45))
+
+    @MainActor
+    func testOnlyTheRestingBrushFollowsTheDiagonal() {
+        let brush = StudioItem.brush(BrushKind.presets[1])
+        let flat = StudioLayout(size: laptop.bounds.size)
+        let home = flat.home(for: brush), inclined = laptop.home(for: brush)
+        let orbit = ToolOrbit()
+        orbit.reorient(from: home, to: inclined)
+        XCTAssertEqual(orbit.camera, inclined)
+        XCTAssertNotEqual(home, inclined)
+        orbit.camera.turn(dx: 23, dy: 84, twist: 0.8)
+        let turned = orbit.camera
+        orbit.reorient(from: inclined, to: home)
+        XCTAssertEqual(orbit.camera, turned)
+        let seal = StudioItem.seal(Seal.builtIn[0])
+        XCTAssertEqual(laptop.home(for: seal), flat.home(for: seal))
+    }
+
+    func testBothEndsStayAboveTheFoldDuringReset() throws {
+        let w = Int(laptop.primary.width), h = Int(laptop.primary.height)
+        let usable = laptop.picture.height / CGFloat(h), width = laptop.picture.width / CGFloat(h)
+        let center = laptop.picture.midY / CGFloat(h)
+        for brush in BrushKind.presets {
+            let item = StudioItem.brush(brush)
+            let model = try ToolModel(item)
+            let home = laptop.home(for: item)
+            let whole = ToolModel.Camera(zoom: model.minimum(usable), pitch: 0, yaw: 0)
+            for step in 0...8 {
+                let view = whole.toward(home, fraction: Double(step) / 8)
+                let camera = view.framed(view.zoom, usable: usable, center: center, width: width, edge: .bottom)
+                let pose = ToolModel.Pose(finish: .init(), photo: nil, camera: camera)
+                let image = try XCTUnwrap(model.picture(pose, width: w, height: h).cgImage)
+                let data = try XCTUnwrap(image.dataProvider?.data)
+                let pixels = try XCTUnwrap(CFDataGetBytePtr(data))
+                var bounds = CGRect.null
+                for y in 0..<h {
+                    let row = pixels + y * image.bytesPerRow
+                    for x in 0..<w where row[x * 4 + 3] > 8 {
+                        bounds = bounds.union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                }
+                withExtendedLifetime(data) {}
+                XCTAssertTrue(CGRect(x: 12, y: 56, width: w - 24, height: h - 68).contains(bounds), "\(item.id) \(bounds)")
+                if step == 8 {
+                    XCTAssertGreaterThan(bounds.width, bounds.height)
+                    XCTAssertGreaterThan(bounds.width, 250)
+                }
+            }
+        }
+    }
+
     func testStudioUsesTheWindowAndTheActiveFold() throws {
         let wide = CGSize(width: 951, height: 669)
         let tall = CGSize(width: 669, height: 951)

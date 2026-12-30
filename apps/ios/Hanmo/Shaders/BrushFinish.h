@@ -6,6 +6,12 @@ float3 turnTool(float3 point, float4 q) {
 }
 
 #ifndef BRUSH_VERTEX
+// Feather a magnified detail at an internal pane boundary in the existing
+// depth pass. Both hosts composite the result as premultiplied colour.
+float4 studioColor(float3 rgb, float edge) {
+    return float4(rgb, 1.0) * (1.0 - smoothstep(0.90, 1.0, edge));
+}
+
 float2 brushAtlas(int part, float2 uv) {
     float2 band = part == 0 ? float2(0, 896) :
                   part == 1 ? float2(896, 896) : part == 2 ? float2(1792, 160) :
