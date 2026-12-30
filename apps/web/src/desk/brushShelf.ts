@@ -1,3 +1,13 @@
+// Fit the row without changing the art. When it overflows, put the centre of
+// the last brush just beyond the edge so the barrel, not just padding, is cut.
+export function shelfLayout(width: number, height: number, count: number) {
+  const gutter = Math.min(64, Math.max(24, width * 0.125));
+  const natural = Math.max(72, height * 192 / 1024 + Math.min(36, Math.max(8, width * 0.032)));
+  if (count <= 1 || natural * count + gutter * 2 <= width) return { step: natural, max: 0 };
+  const step = Math.max(52, (width - gutter + height * 0.008) / (count - 0.5));
+  return { step, max: step * count + gutter * 2 - width };
+}
+
 // The shelf is a free horizontal scroll, with no item snap. Because the desk is
 // one canvas, native scrolling can't supply touch momentum here. Positions are in
 // CSS pixels and velocities in pixels per millisecond, including at the edges.

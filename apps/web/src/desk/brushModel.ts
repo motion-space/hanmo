@@ -46,6 +46,10 @@ flat in int part;
 uniform int material;
 uniform vec4 pattern;
 uniform sampler2D picture;
+uniform sampler2D previous;
+uniform vec4 previousPattern;
+uniform int previousMaterial;
+uniform float blend;
 uniform sampler2D atlas;
 out vec4 color;
 void main() {
@@ -55,7 +59,14 @@ void main() {
   vec4 photo = vec4(0);
   if (part == 1 && printed) photo = texture(picture, wrapPhoto(local, pattern));
   vec3 base = texture(atlas, brushAtlas(part, uv)).rgb;
-  color = vec4(brushFinish(part, normalize(n), local, base, material, photo), 1);
+  vec3 normal = normalize(n);
+  vec3 result = brushFinish(part, normal, local, base, material, photo);
+  if (blend < 1.0 && (part == 1 || part >= 5)) {
+    vec4 from = vec4(0);
+    if (part == 1 && previousPattern.w > 0.0) from = texture(previous, wrapPhoto(local, previousPattern));
+    result = mix(brushFinish(part, normal, local, base, previousMaterial, from), result, blend);
+  }
+  color = vec4(result, 1);
 }`;
 
 export interface Camera {
@@ -64,6 +75,7 @@ export interface Camera {
   zoom: number;
   center: number;
   usable: number;
+  shelf?: { height: number; progress: number };
 }
 
 // Resolve the narrow strip only, not the full desk. Use a sample count supported
@@ -91,6 +103,7 @@ export class BrushModel {
   private readonly collar: number;
   private texture: WebGLTexture | null = null;
   private aspect = 0;
+  private before?: { finish: Finish; texture: WebGLTexture | null; aspect: number };
   private surface?: Surface;
   private readonly samples: number[];
   private readonly limit: number;
@@ -160,9 +173,19 @@ export class BrushModel {
     }
   }
 
+  private endBlend() {
+    if (this.before && this.before.texture !== this.texture) this.gl.deleteTexture(this.before.texture);
+    this.before = undefined;
+  }
+
+  beginBlend(from: Finish) {
+    this.endBlend();
+    this.before = { finish: { ...from }, texture: this.texture, aspect: this.aspect };
+  }
+
   photo(image: HTMLCanvasElement | null) {
     const next = image ? this.upload(image, this.gl.MIRRORED_REPEAT) : null;
-    this.gl.deleteTexture(this.texture);
+    if (this.before?.texture !== this.texture) this.gl.deleteTexture(this.texture);
     this.texture = next;
     this.aspect = image ? image.width / image.height : 0;
   }
@@ -217,14 +240,20 @@ export class BrushModel {
     surface.target.dispose();
   }
 
-  private render(f: Finish, camera: Camera, surface: Surface) {
+  private render(f: Finish, camera: Camera, surface: Surface, blend = 1) {
     const gl = this.gl, { target } = surface;
     const lo = this.minimum(camera.usable);
     const zoom = Math.max(lo, Math.min(2, camera.zoom));
     const close = Math.min(1, (zoom - lo) / (1 - lo));
-    const pivot = (this.length + this.tip) * 0.5 * (1 - close) + this.lip * close;
-    const pixels = target.height * this.scale(camera.usable) * zoom;
-    const a = camera.yaw, t = camera.pitch;
+    const travel = camera.shelf?.progress ?? 1;
+    // A single depth target survives the entire move. Project the selected
+    // item's exact shelf size and camera, then move its centre to the ferrule.
+    const start = (1 - travel) * (camera.shelf?.height ?? 0) * this.scale(0.99) * this.minimum(0.99);
+    const end = travel * this.scale(camera.usable) * zoom;
+    const middle = (this.length + this.tip) / 2;
+    const pivot = middle + (this.lip - middle) * close * end / (start + end);
+    const pixels = target.height * (start + end);
+    const a = Math.atan2(Math.sin(camera.yaw), Math.cos(camera.yaw)) * travel, t = camera.pitch * travel;
     gl.bindFramebuffer(gl.FRAMEBUFFER, surface.fbo);
     gl.disable(gl.SCISSOR_TEST);
     gl.clearColor(0, 0, 0, 0);
@@ -234,10 +263,14 @@ export class BrushModel {
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.bindVertexArray(this.vao);
+    const old = this.before;
     this.program.use().f3('frame', 2 * pixels / target.width, 2 * pixels / target.height, 1 - 2 * camera.center)
       .f4('turn', [Math.cos(a), Math.sin(a), this.start, 1 / (2 * Math.PI * this.radius)])
-      .f4('pitch', [Math.cos(t), Math.sin(t), pivot, close * 0.72 / this.length])
+      .f4('pitch', [Math.cos(t), Math.sin(t), pivot, travel * close * 0.72 / this.length])
       .f4('pattern', [f.zoom, f.shift, this.aspect, +!!this.texture]).i1('material', materials.indexOf(f.material))
+      .f1('blend', old ? blend : 1).i1('previousMaterial', materials.indexOf(old?.finish.material ?? 'original'))
+      .f4('previousPattern', old ? [old.finish.zoom, old.finish.shift, old.aspect, +!!old.texture] : [1, 0, 1, 0])
+      .tex('previous', 2, old?.texture ?? this.atlas)
       .tex('picture', 0, this.texture ?? this.atlas).tex('atlas', 1, this.atlas);
     gl.drawElements(gl.TRIANGLES, this.count, gl.UNSIGNED_SHORT, 0);
     gl.activeTexture(gl.TEXTURE0);
@@ -254,7 +287,8 @@ export class BrushModel {
     return target.tex;
   }
 
-  draw(f: Finish, camera: Camera, width: number, height: number) {
+  draw(f: Finish, camera: Camera, width: number, height: number, blend = 1) {
+    if (blend >= 1) this.endBlend();
     const k = Math.min(1, this.limit / Math.max(width, height));
     const w = Math.max(1, Math.round(width * k)), h = Math.max(1, Math.round(height * k));
     if (this.surface?.target.width !== w || this.surface.target.height !== h) {
@@ -262,7 +296,7 @@ export class BrushModel {
       this.surface = undefined;
       this.surface = this.createSurface(w, h);
     }
-    return this.render(f, camera, this.surface);
+    return this.render(f, camera, this.surface, blend);
   }
 
   /** One readback on commit. The cursor and tray take a crop of the gallery picture. */
@@ -297,6 +331,7 @@ export class BrushModel {
   }
 
   dispose() {
+    this.endBlend();
     const gl = this.gl;
     this.release(this.surface);
     gl.deleteVertexArray(this.vao);

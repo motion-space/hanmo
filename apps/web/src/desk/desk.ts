@@ -775,7 +775,8 @@ export class DeskScreen {
 
   build(ui: UI) {
     this.lastUI = ui;
-    if (this.editor) return this.editor.build();
+    const shelf = this.editor?.reveal() ?? 0;
+    if (this.editor && shelf === 1) return this.editor.build(shelf);
     const desk = currentDesk();
     const look = desk.look;
     const L = deskLayout(ui.width, ui.height, this.headerButtons);
@@ -848,6 +849,7 @@ export class DeskScreen {
     this.dryNotice(ui, L, look);
     this.placingBar(ui, L, look);
     this.buildPanels(ui, desk);
+    if (this.editor) this.editor.build(shelf);
     if (this.closing) ui.region({ id: 'desk.closing', x: 0, y: 0, w: ui.width, h: ui.height, cursor: 'progress', onDown: () => true, onWheel: () => true });
   }
 
@@ -1210,7 +1212,9 @@ export class DeskScreen {
         scale: L.scale,
         shadow: selected ? [5, 10, 7, 0.45] : [2, 3, 2.5, 0.5],
       });
-      ui.sprite(`${key}.head`, sprite, x0 + 10 + nameW + 9, cy - headH / 2);
+      const tip = x0 + 10 + nameW + 9;
+      if (selected && this.editor?.hasPortrait) this.editor.rest = { x: tip, y: cy, length: headW * 2 };
+      else ui.sprite(`${key}.head`, sprite, tip, cy - headH / 2);
       const rect = { x: x0, y, w, h };
       ui.region({
         id: key,

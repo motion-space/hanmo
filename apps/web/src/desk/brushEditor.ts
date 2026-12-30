@@ -5,9 +5,9 @@ import { host } from '../host';
 import { clearArea } from '../insets';
 import { pickImage } from './panels';
 import { reducedMotion } from './paperSwap';
-import { brushPicture, materials, loadFinish, normalizePhoto, original, saveFinish } from './brushFinish';
+import { type Finish, brushPicture, materials, loadFinish, normalizePhoto, original, saveFinish } from './brushFinish';
 import { BrushModel } from './brushModel';
-import { BrushShelf } from './brushShelf';
+import { BrushShelf, shelfLayout } from './brushShelf';
 
 const dark: C = [0.055, 0.055, 0.055, 1];
 const light: C = [0.965, 0.965, 0.965, 1];
@@ -70,10 +70,30 @@ export class BrushEditor {
   private readonly shelf = new BrushShelf();
   private pointer?: number;
 
-  constructor(private kind: BrushKind, private ui: UI, private leave: () => void) {}
+  private closing = false;
+  private readonly initial: BrushKind;
+  rest?: { x: number; y: number; length: number };
+  hasPortrait = false;
+
+  constructor(private kind: BrushKind, private ui: UI, private leave: () => void) {
+    this.initial = kind;
+  }
+
+  reveal() {
+    const goal = this.closing ? 0 : 1;
+    const amount = reducedMotion() ? goal : this.ui.spring('handle.reveal', goal, { initial: 0, stiffness: 420, damping: 40 });
+    if (!amount && this.closing) { this.leave(); return 0; }
+    if (amount < 1) {
+      this.hasPortrait = !!(brushPicture(this.initial.id)?.picture || image(this.ui, 'gallery-' + this.initial.id));
+    }
+    return amount;
+  }
 
   cancel() {
-    if (!this.detail) this.leave();
+    if (!this.detail) {
+      this.closing = true;
+      this.ui.onInvalidate();
+    }
     else if (!this.detail.saving) {
       this.returning = true;
       this.ui.onInvalidate();
@@ -85,24 +105,26 @@ export class BrushEditor {
     this.ui.forget('handle.');
   }
 
-  build() {
+  build(reveal: number) {
     const ui = this.ui, area = clearArea(ui.width, ui.height);
     const cx = area.x + area.w / 2;
     const size = Math.min(0.64 * area.h, Math.max(100, area.h - 136));
-    const step = Math.max(72, size * 192 / 1024 + clamp(area.w * 0.032, 8, 36));
-    const max = Math.max(0, step * BRUSHES.length + Math.max(48, area.w * 0.16) - area.w);
+    const { step, max } = shelfLayout(area.w, size, BRUSHES.length);
     const position = (kind: BrushKind) => step * (BRUSHES.indexOf(kind) + 0.5 - BRUSHES.length / 2);
-    this.shelf.layout(max, max / 2 + position(this.kind));
+    this.shelf.layout(max, this.kind.id === BRUSHES[BRUSHES.length - 1].id ? max : 0);
     if (!this.detail && this.shelf.step(ui.t * 1000)) ui.wantsFrame = true;
     const offset = max / 2 - this.shelf.offset;
     const t = this.detail?.ready && !this.returning ? 1 : 0;
-    const open = reducedMotion() ? t : ui.spring('handle.open', t, { stiffness: 300, damping: 35 });
+    const spring = reducedMotion() ? t : ui.spring('handle.open', t, { stiffness: 300, damping: 35, initial: 0 });
+    const open = this.detail?.pull ?? spring;
+    if (this.detail?.pull !== undefined) ui.settle('handle.open', open);
     if (this.returning && !open) {
       this.detail?.dispose();
       this.detail = undefined;
       this.returning = false;
     }
-    ui.rect('handle.bg', { x: 0, y: 0, w: ui.width, h: ui.height }, 0, { fill: this.detail ? [0, 0, 0, 1] : dark });
+    const shade = dark[0] * (1 - open);
+    ui.rect('handle.bg', { x: 0, y: 0, w: ui.width, h: ui.height }, 0, { fill: [shade, shade, shade, reveal] });
     this.detail?.glow(open);
     const bottom = area.y + (area.h + size) / 2 - 24;
     const height = (kind: BrushKind) => size * (kind.id === 'xiaokai' ? 0.82 : kind.id === 'zhongkai' ? 0.92 : kind.id === 'dou' ? 0.79 : 1);
@@ -127,7 +149,8 @@ export class BrushEditor {
       onCancel: (p: PEvent) => end(p, true),
       onWheel: (e: WheelEvent) => this.shelf.wheel(e.deltaX, e.deltaY, navigator.platform.startsWith('Mac')),
     };
-    if (!this.detail) ui.region({ id: 'handle.scroll', ...area, cursor: max ? 'grab' : 'default', ...drag });
+    if (!this.detail && reveal === 1) ui.region({ id: 'handle.scroll', ...area, cursor: max ? 'grab' : 'default', ...drag });
+    let originHeight = height(this.kind);
     if (open < 1) for (const b of BRUSHES) {
       const id = 'handle.item.' + b.id;
       const selected = this.detail && b.id === this.kind.id;
@@ -136,11 +159,23 @@ export class BrushEditor {
       const sprite = version?.picture ? ui.sprites.image(id + '.' + version.version, version.picture.gallery) : image(ui, 'gallery-' + b.id);
       const hover = ui.spring(id + '.lift', !this.detail && ui.hover === id ? 1 : 0);
       const h = height(b) * (1 + 0.035 * hover), w = h * 192 / 1024;
+      if (selected) originHeight = h;
       if (sprite && (!selected || !open)) {
-        ui.spriteIn(id, sprite, { x: x - w / 2 + open * (x - cx), y: bottom - h, w, h }, { opacity: 1 - open });
+        const start = b.id === this.initial.id && reveal < 1 && this.hasPortrait ? this.rest : undefined;
+        if (start) {
+          // Pivot at the tip, so the brush leaves the desk from the end the user can see.
+          const length = start.length + (h - start.length) * reveal;
+          const angle = (reveal - 1) * Math.PI / 2;
+          const tx = start.x + (x - start.x) * reveal, ty = start.y + (bottom - h - start.y) * reveal;
+          const width = length * 192 / 1024;
+          ui.spriteIn(id, sprite, { x: tx - Math.sin(angle) * length / 2 - width / 2,
+            y: ty + (Math.cos(angle) - 1) * length / 2, w: width, h: length }, { rotate: angle });
+        } else {
+          ui.spriteIn(id, sprite, { x: x - w / 2, y: bottom - h, w, h }, { opacity: reveal * (1 - open) });
+        }
       }
-      ui.text(id + '.name', b.name, SERIF(15, 500), x, bottom + 12, alpha(light, b.id === this.kind.id ? 1 : 0.65 + 0.35 * hover), { align: 'center', opacity: 1 - open });
-      if (!this.detail) ui.region({
+      ui.text(id + '.name', b.name, SERIF(15, 500), x, bottom + 12, alpha(light, b.id === this.kind.id ? 1 : 0.65 + 0.35 * hover), { align: 'center', opacity: reveal * (1 - open) });
+      if (!this.detail && reveal === 1) ui.region({
         id, x: x - step / 2, y: bottom - h - 12, w: step, h: h + 60, cursor: 'pointer',
         ...drag,
         onUp: (p) => {
@@ -150,8 +185,10 @@ export class BrushEditor {
         },
       });
     }
-    if (this.detail) this.detail.build(open, cx + offset + position(this.kind), bottom, height(this.kind), this.returning);
-    else {
+    if (this.detail) this.detail.build(open, cx + offset + position(this.kind), bottom, originHeight, this.returning);
+    else if (reveal < 1) {
+      ui.region({ id: 'handle.enter', x: 0, y: 0, w: ui.width, h: ui.height, onWheel: () => true });
+    } else {
       action(ui, 'close', area.x + 34, area.y + 34, 'close', () => this.cancel());
       ui.text('handle.title', '毛笔', SERIF(18, 600), cx, area.y + 22, light, { align: 'center' });
     }
@@ -164,9 +201,12 @@ class BrushDetail {
   private photo: HTMLCanvasElement | null = null;
   private tint: number[] | null = null;
   private view = camera();
+  private destination?: ReturnType<typeof camera>;
   private tab = 0;
   private reading = true;
   private dirty = false;
+  private changed = -Infinity;
+  private initial?: { finish: Finish; photo: HTMLCanvasElement | null };
   private placing = false;
   private lastTap?: PEvent;
   ready = false;
@@ -175,6 +215,8 @@ class BrushDetail {
   private message = '';
   private preview?: { tex: WebGLTexture; id: number; sig: string };
   private points = new Map<number, PEvent>();
+  private edge?: number;
+  pull?: number;
   private releasePicker?: () => void;
 
   constructor(private ui: UI, private kind: BrushKind, private back: () => void) {
@@ -194,7 +236,14 @@ class BrushDetail {
     ui.rect('handle.glow.bottom', { x: 0, y: mid, w, h: ui.height - mid }, 0, { fill: shade(0.045), fill2: shade(0.21) });
   }
 
+  private changeFinish() {
+    if (!this.model || reducedMotion()) return;
+    this.changed = this.ui.t;
+    this.model.beginBlend(this.finish);
+  }
+
   private setPhoto(image: HTMLCanvasElement | null) {
+    if (this.ready) this.changeFinish();
     const color = image ? tone(image) : null;
     this.model!.photo(image);
     this.photo = image;
@@ -211,6 +260,7 @@ class BrushDetail {
       if (this.closed) return;
       if (photo) this.setPhoto(photo);
       this.finish = finish;
+      this.initial = { finish: { ...finish }, photo };
     } catch (error) {
       console.warn('Brush not loaded', error);
       this.message = this.model ? '贴图读取失败，请重新选图' : '毛笔未能载入，请重新打开';
@@ -258,6 +308,7 @@ class BrushDetail {
     try {
       const picture = this.photo || this.finish.material !== 'original' ? this.model.picture(this.finish) : null;
       await saveFinish(this.kind.id, this.finish, this.photo, picture);
+      this.dirty = false;
       this.saving = false;
       if (!this.closed) this.back();
     } catch {
@@ -279,13 +330,36 @@ class BrushDetail {
       const distance = (a: PEvent) => Math.hypot(a.x - other.x, a.y - other.y);
       this.view.zoom = clamp(this.view.zoom * distance(p) / Math.max(1, distance(prev)), lower, 2);
     } else {
-      this.view.yaw = (this.view.yaw + (p.x - prev.x) / 84) % (2 * Math.PI);
+      const yaw = this.view.yaw + (p.x - prev.x) / 84;
+      this.view.yaw = Math.atan2(Math.sin(yaw), Math.cos(yaw));
       this.view.pitch = clamp(this.view.pitch + (p.y - prev.y) / 125, -Math.PI / 2, Math.PI / 2);
     }
   }
 
   private changeView(lower: number) {
-    this.view = this.view.zoom <= lower ? camera() : { yaw: 0, pitch: 0, zoom: lower };
+    this.aim((this.destination ?? this.view).zoom <= lower ? camera() : { yaw: 0, pitch: 0, zoom: lower });
+  }
+
+  private aim(goal: ReturnType<typeof camera>) {
+    if (reducedMotion()) { this.view = goal; return; }
+    this.destination = goal;
+    for (const axis of ['zoom', 'pitch', 'yaw'] as const) {
+      this.ui.settle('handle.camera.' + axis, this.view[axis]);
+    }
+  }
+
+  private stepCamera() {
+    const goal = this.destination;
+    if (!goal) return;
+    let moving = false;
+    for (const axis of ['zoom', 'pitch', 'yaw'] as const) {
+      const key = 'handle.camera.' + axis;
+      const target = goal[axis];
+      const now = this.ui.spring(key, target, {initial: this.view[axis], stiffness: 490, damping: 43});
+      this.view[axis] = now;
+      if (now !== target) moving = true;
+    }
+    if (!moving) this.destination = undefined;
   }
 
   build(open: number, x: number, bottom: number, h: number, returning: boolean) {
@@ -295,20 +369,29 @@ class BrushDetail {
     const busy = this.reading || this.saving || !this.model;
     const usable = Math.max(0.12, (area.h - 196) / H);
     const lower = this.model?.minimum(usable) ?? 0.2;
+    if (returning && this.dirty && this.initial && this.model) {
+      if (this.initial.photo !== this.photo) this.setPhoto(this.initial.photo);
+      else this.changeFinish();
+      this.finish = this.initial.finish;
+      this.dirty = false;
+    }
     if (this.model && open > 0 && W > 0 && H > 0) {
+      if (!returning) this.stepCamera();
       this.view.zoom = clamp(this.view.zoom, lower, 2);
       const width = Math.min(W, Math.ceil(H * 0.27));
       const pixels = Math.max(1, Math.round(width * ui.gfx.dpr)), lines = Math.max(1, Math.round(H * ui.gfx.dpr));
-      const first = this.model.minimum(0.99);
       const pose = {
-        zoom: first + (this.view.zoom - first) * open, pitch: open * this.view.pitch, yaw: open * this.view.yaw,
-        center: 0.5 + open * ((area.y + area.h / 2 - 38) / H - 0.5), usable: 0.99 + (usable - 0.99) * open,
+        ...this.view, usable, shelf: { height: h / H, progress: open },
+        center: ((bottom - h / 2) * (1 - open) + (area.y + area.h / 2 - 38) * open) / H,
       };
       const f = this.finish;
-      const sig = [pixels, lines, usable, pose.center, open, this.view.zoom, this.view.yaw, this.view.pitch, f.zoom, f.shift, f.material].join('|');
+      const t = reducedMotion() ? 1 : clamp((ui.t - this.changed) / 0.19, 0, 1);
+      const blend = t * t * (3 - 2 * t);
+      if (blend < 1) ui.wantsFrame = true;
+      const sig = [pixels, lines, blend, usable, pose.center, open, h, this.view.zoom, this.view.yaw, this.view.pitch, f.zoom, f.shift, f.material].join('|');
       if (this.preview?.sig !== sig) {
         try {
-          const tex = this.model.draw(f, pose, pixels, lines);
+          const tex = this.model.draw(f, pose, pixels, lines, blend);
           this.preview = { tex, id: ui.gfx.retexture(tex), sig };
         } catch (error) {
           console.warn('Brush renderer unavailable', error);
@@ -319,14 +402,35 @@ class BrushDetail {
           return;
         }
       }
-      const w = width * (h / H + (1 - h / H) * open);
-      const rect = { x: x + (cx - x) * open - w / 2, y: (bottom - h) * (1 - open), w, h: h + (H - h) * open };
+      const rect = { x: x + (cx - x) * open - width / 2, y: 0, w: width, h: H };
       ui.op({ kind: 'texture', key: 'handle.mesh', rect, tex: this.preview.tex, texID: this.preview.id, style: {} });
-      const end = (p: PEvent) => this.points.delete(p.e.pointerId);
+      const end = (p: PEvent, cancelled = false) => {
+        this.points.delete(p.e.pointerId);
+        if (p.e.pointerId !== this.edge) return;
+        const goBack = !cancelled && (this.pull ?? 1) < 0.55;
+        this.edge = undefined;
+        this.pull = undefined;
+        if (goBack) this.back();
+      };
       if (!busy && !returning) ui.region({
         id: 'handle.rotate', x: 0, y: 0, w: W, h: H, cursor: this.points.size ? 'grabbing' : 'grab',
-        onDown: (p) => { if (this.points.size < 2) this.points.set(p.e.pointerId, p); },
-        onMove: (p) => this.move(p, lower), onUp: end, onCancel: end,
+        onDown: (p) => {
+          this.destination = undefined;
+          if (this.points.size || this.edge !== undefined) {
+            this.edge = undefined;
+            this.pull = undefined;
+          } else if (!reducedMotion() && p.e.pointerType === 'touch' && p.x < 24) {
+            this.edge = p.e.pointerId;
+          }
+          if (this.points.size < 2) this.points.set(p.e.pointerId, p);
+        },
+        onMove: (p) => {
+          if (this.edge === p.e.pointerId) {
+            this.pull = clamp(1 - (p.x - p.startX) / Math.max(1, Math.min(W * 0.72, 360)), 0.001, 1);
+            this.points.set(p.e.pointerId, p);
+          } else this.move(p, lower);
+        },
+        onUp: end, onCancel: (p) => end(p, true),
         onClick: (p) => {
           const prev = this.lastTap;
           if (prev && p.e.timeStamp - prev.e.timeStamp <= 300 && Math.hypot(p.x - prev.x, p.y - prev.y) < 18) {
@@ -334,10 +438,11 @@ class BrushDetail {
             this.lastTap = undefined;
           } else this.lastTap = p;
         },
-        onWheel: (e) => { this.view.zoom = clamp(this.view.zoom * Math.exp(-e.deltaY * 0.002), lower, 2); },
+        onWheel: (e) => { this.destination = undefined; this.view.zoom = clamp(this.view.zoom * Math.exp(-e.deltaY * 0.002), lower, 2); },
       });
     }
-    if (returning) return;
+    // The model never fades. The controls have their own shorter entrance.
+    ui.pushFx({ opacity: this.ready ? clamp(open * 1.5 - 0.35, 0, 1) : 1 });
     ui.text('handle.name', this.kind.name, SERIF(18, 600), cx, top - 12, light, { align: 'center' });
     if (!this.saving) action(ui, 'cancel', area.x + 34, top, 'back', this.back);
     if (this.message || busy) {
@@ -346,9 +451,12 @@ class BrushDetail {
       ui.rect('handle.note.bg', { x: cx - w / 2, y: cy - 132, w, h: 36 }, 18, { fill: control });
       ui.text('handle.note', text, SANS(14), cx, cy - 124, light, { align: 'center', maxWidth: w - 16 });
     }
-    if (busy) return;
-    action(ui, 'save', area.x + area.w - 34, top, 'check', () => void this.save(), 44, true);
-    this.tools(cx, cy, Math.min(312, area.w - 24), lower);
+    if (!busy) {
+      action(ui, 'save', area.x + area.w - 34, top, 'check', () => void this.save(), 44, true);
+      this.tools(cx, cy + (1 - open) * 30, Math.min(312, area.w - 24), lower);
+    }
+    ui.popFx();
+    if (returning || (this.ready && open < 0.35)) ui.region({ id: 'handle.transition', ...area });
   }
 
   private tools(cx: number, cy: number, width: number, lower: number) {
@@ -375,7 +483,7 @@ class BrushDetail {
         const r = ui.pressing(id) ? 13 : ui.hover === id ? 16 : 15;
         if (swatch) ui.spriteIn(id, swatch, { x: here - r, y: row - r, w: 2 * r, h: 2 * r }, { radius: r });
         ui.region({ id, x: here - 22, y: row - 22, w: 44, h: 44, cursor: 'pointer', onClick: () => {
-          if (material !== f.material) { this.dirty = true; f.material = material; this.message = ''; }
+          if (material !== f.material) { this.changeFinish(); this.dirty = true; f.material = material; this.message = ''; }
         } });
       });
     } else if (this.tab === 1) {
@@ -408,8 +516,8 @@ class BrushDetail {
     } else {
       action(ui, 'whole', x + 36, row, Math.round(this.view.zoom * 100) + '%', () => this.changeView(lower), 56);
       slider(ui, 'handle.zoom', { x: x + 70, y: row - 14, w: width - 132, left: '', right: '', look,
-        min: lower, max: 2, value: this.view.zoom, onChange: (v) => { this.view.zoom = v; } });
-      action(ui, 'reset', x + width - 30, row, 'restore', () => { this.view = camera(); });
+        min: lower, max: 2, value: this.view.zoom, onChange: (v) => { this.destination = undefined; this.view.zoom = v; } });
+      action(ui, 'reset', x + width - 30, row, 'restore', () => this.aim(camera()));
     }
   }
 }

@@ -37,7 +37,6 @@ struct DeskView: View {
     /// 制印: the sheet a seal of one's own is cut on.
     @State private var makingSeal = false
     @State private var wantsSealMaker = false
-    @State private var pendingTool: StudioItem?
     @State private var studio: StudioItem?
     @State private var sharing = false
     /// The work's ink has been read and put on the sheet.
@@ -198,6 +197,7 @@ struct DeskView: View {
             markDirty()
         }
         .onChanged(of: rubber) { canvas.setRubber($0) }
+        .onChanged(of: studio != nil) { canvas.view?.coveredByStudio = $0 }
         .onChanged(of: shown) { canvas.setDeskUp($0) }
         .onChanged(of: sheetShown) { if $0 { canvas.redraw() } }
         .onChanged(of: sealing) { on in
@@ -235,8 +235,18 @@ struct DeskView: View {
             }
         }
         .fullScreenCover(isPresented: $sharing) { sharePage }
-        .fullScreenCover(item: $studio, onDismiss: { sealHand.refreshSkin() }) { tool in
-            ToolGallery(initial: tool)
+        .allowsHitTesting(studio == nil)
+        .accessibilityHidden(studio != nil)
+        .overlayPreferenceValue(DeskToolAnchor.self) { anchor in
+            if let studio {
+                GeometryReader { geo in
+                    ToolGallery(initial: studio, dock: anchor.map { geo[$0] }) {
+                        self.studio = nil
+                        sealHand.refreshSkin()
+                    }
+                }
+                .transition(.identity)
+            }
         }
         .persistentSystemOverlays(.hidden)
         // Not before the work's own ink is on the sheet.
@@ -1115,6 +1125,7 @@ struct DeskView: View {
             }
         }
         dock.selectedSeal = sealHand.seal
+        dock.presenting = studio
         dock.sealPanel = panelBinding(.seal)
         dock.named = named
         dock.tucked = tucked
@@ -1123,17 +1134,13 @@ struct DeskView: View {
         dock.leading = dockFrame.width > 1 ? dockFrame.minX + margin : nil
         dock.sealChoices = {
             AnyView(SealPanel(hand: sealHand, onPick: { panel = nil }, onEdit: {
-                pendingTool = .seal(sealHand.seal)
+                studio = .seal(sealHand.seal)
                 panel = nil
             }, onMake: {
                 wantsSealMaker = true
                 panel = nil
             }, onSize: { canvas.previewSeal($0) }).panelBackground().onDisappear {
                 // Only once the panel has gone: a sheet does not come up over one that is leaving.
-                if let pendingTool {
-                    studio = pendingTool
-                    self.pendingTool = nil
-                }
                 guard wantsSealMaker else { return }
                 wantsSealMaker = false
                 makingSeal = true
@@ -1141,13 +1148,9 @@ struct DeskView: View {
         }
         dock.brushPanel = panelBinding(.brush)
         dock.brushChoices = AnyView(BrushPanel(session: session) {
-            pendingTool = .brush(session.brush)
+            studio = .brush(session.brush)
             panel = nil
-        }.panelBackground(scrolls: true).onDisappear {
-            guard let pendingTool else { return }
-            studio = pendingTool
-            self.pendingTool = nil
-        })
+        }.panelBackground(scrolls: true))
         dock.rubberPanel = panelBinding(.eraser)
         dock.rubberChoices = AnyView(EraserPanel(session: session, hasGuides: artwork.guide.style != .none).panelBackground())
         return dock

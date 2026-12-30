@@ -129,47 +129,94 @@ final class ToolModel {
         return max(0.01, min(0.99, floor(100 * fit) / 100))
     }
 
+    /// Position and size of the actual image on the shelf, relative to the fixed
+    /// Metal strip. Horizontal travel is a layer translation, not a new buffer.
+    struct Source: Equatable {
+        var center: CGFloat
+        var height: CGFloat
+    }
+
+    var shelfCamera: Camera {
+        kind.isSeal ? Camera(zoom: 1.15, pitch: 0.24, usable: 0.92, yaw: 0.58)
+                    : Camera(zoom: 0, pitch: 0, usable: 0.99, yaw: 0)
+    }
+
+    struct Projection {
+        var center, scale, pivot, perspective, pitch, yaw: CGFloat
+    }
+
+    /// Project both endpoints with the same camera that generated the saved still.
+    /// Interpolate the projected pivot, so the tip does not dip before moving up.
+    func projection(_ camera: Camera, from source: Source? = nil, progress: CGFloat = 1) -> Projection {
+        func optics(_ c: Camera) -> Projection {
+            let lower = minimum(c.usable)
+            let zoom = max(lower, min(2, c.zoom))
+            let close = min(1, (zoom - lower) / (1 - lower))
+            let scale = framing(c.usable) * zoom
+            guard let m = shape else {
+                return Projection(center: c.center, scale: 0.255 * scale, pivot: 0, perspective: 0,
+                                  pitch: c.pitch, yaw: c.yaw)
+            }
+            let middle = CGFloat(m.length + m.tip) * 0.5
+            return Projection(center: c.center, scale: scale * 0.315 / CGFloat(m.lip - m.tip),
+                              pivot: middle + (CGFloat(m.lip) - middle) * close,
+                              perspective: close * 0.72 / CGFloat(m.length), pitch: c.pitch, yaw: c.yaw)
+        }
+        let end = optics(camera)
+        guard let source, progress < 1 else { return end }
+        let start = optics(shelfCamera)
+        let p = max(0, progress)
+        let a = (1 - p) * source.height * start.scale, b = p * end.scale
+        let angle = end.yaw - start.yaw
+        return Projection(center: source.center * (1 - p) + end.center * p, scale: a + b,
+                          pivot: (a * start.pivot + b * end.pivot) / max(1e-9, a + b),
+                          perspective: end.perspective * p,
+                          pitch: start.pitch + (end.pitch - start.pitch) * p,
+                          yaw: start.yaw + atan2(sin(angle), cos(angle)) * p)
+    }
+
+
     struct Pose {
         var finish: ToolFinish
         var photo: MTLTexture?
         var camera = Camera()
+        var source: Source?
+        var progress: CGFloat = 1
     }
 
     private struct Uniforms {
-        var frame, turn, pitch, pattern, surface: SIMD4<Float>
+        var frame, turn, pitch, pattern, surface, previousPattern: SIMD4<Float>
     }
 
     enum Output: Int { case editor, tray, skin }
 
     @discardableResult
     func draw(_ pose: Pose, pass: MTLRenderPassDescriptor, drawable: CAMetalDrawable? = nil,
-              output: Output = .editor) -> MTLCommandBuffer? {
+              output: Output = .editor, previous: Pose? = nil, blend: CGFloat = 1,
+              onFrame: (() -> Void)? = nil) -> MTLCommandBuffer? {
         guard let target = pass.colorAttachments[0].texture,
               let commands = queue.makeCommandBuffer(),
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
-        let f = pose.finish, image = pose.photo ?? atlas, camera = pose.camera
-        let lower = minimum(camera.usable)
-        let zoom = max(lower, min(2, camera.zoom))
-        let close = Float(min(1, (zoom - lower) / (1 - lower)))
-        let factor = output == .editor ? Float(framing(camera.usable)) : 1
-        let pivot: Float, pixels: Float
-        if let m = shape {
-            pivot = (m.length + m.tip) * 0.5 * (1 - close) + m.lip * close
-            pixels = output == .tray ? 6 : Float(target.height) * factor * 0.315 * Float(zoom) / (m.lip - m.tip)
-        } else {
-            pivot = 0
-            pixels = Float(target.height) * factor * 0.255 * Float(zoom)
+        let image = pose.photo ?? atlas, camera = pose.camera
+        func pattern(_ p: Pose) -> SIMD4<Float> {
+            let texture = p.photo ?? atlas
+            return SIMD4(Float(p.finish.zoom), Float(p.finish.shift), Float(texture.width) / Float(texture.height),
+                         p.photo == nil ? 0 : 1)
         }
+        let lens = projection(camera, from: pose.source, progress: pose.progress)
+        let pixels: Float = output == .tray ? 6 : Float(target.height) * Float(lens.scale)
         let frame = SIMD4(2 * pixels / Float(target.width), 2 * pixels / Float(target.height),
-                          Float(1 - 2 * camera.center), Float(output.rawValue))
-        let a = output == .editor ? Float(camera.yaw) : 0
-        let tilt = output == .editor ? Float(camera.pitch) : 0
-        let shaft = shape?.shaft ?? 0, radius = shape?.radius ?? 1, length = shape?.length ?? 1
+                          Float(1 - 2 * lens.center), Float(output.rawValue))
+        let a = output == .editor ? Float(lens.yaw) : 0
+        let tilt = output == .editor ? Float(lens.pitch) : 0
+        let shaft = shape?.shaft ?? 0, radius = shape?.radius ?? 1
         var uniforms = Uniforms(frame: frame, turn: SIMD4(cos(a), sin(a), shaft, 1 / (2 * .pi * radius)),
-                                pitch: SIMD4(cos(tilt), sin(tilt), output == .editor ? pivot : 0, output == .editor ? close * 0.72 / length : 0),
-                                pattern: SIMD4(Float(f.zoom), Float(f.shift), Float(image.width) / Float(image.height),
-                                               pose.photo == nil ? 0 : 1),
-                                surface: SIMD4(f.material.shaderID, faceWidth, 0, 0))
+                                pitch: SIMD4(cos(tilt), sin(tilt), output == .editor ? Float(lens.pivot) : 0,
+                                             output == .editor ? Float(lens.perspective) : 0),
+                                pattern: pattern(pose),
+                                surface: SIMD4(pose.finish.material.shaderID, faceWidth,
+                                               previous?.finish.material.shaderID ?? 0, previous == nil ? 1 : Float(blend)),
+                                previousPattern: previous.map(pattern) ?? .zero)
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depth)
         encoder.setVertexBuffer(buffer, offset: shape == nil ? 0 : 48, index: 0)
@@ -177,6 +224,7 @@ final class ToolModel {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setFragmentTexture(image, index: 0)
         encoder.setFragmentTexture(atlas, index: 1)
+        encoder.setFragmentTexture(previous?.photo ?? atlas, index: 3)
         if let shape {
             encoder.drawIndexedPrimitives(type: .triangle, indexCount: count, indexType: .uint16,
                                           indexBuffer: buffer, indexBufferOffset: shape.indexOffset)
@@ -186,6 +234,9 @@ final class ToolModel {
         }
         encoder.endEncoding()
         if let drawable { commands.present(drawable) }
+        if let onFrame {
+            commands.addCompletedHandler { _ in DispatchQueue.main.async { onFrame() } }
+        }
         commands.commit()
         return commands
     }
@@ -235,12 +286,9 @@ final class ToolModel {
 
     func gallery(_ pose: Pose) throws -> UIImage {
         var p = pose
-        if kind.isSeal {
-            p.camera = .init(zoom: 1.15, pitch: 0.24, usable: 0.92, yaw: 0.58)
-            return try picture(p, width: 432, height: 768)
-        }
-        p.camera = .init(zoom: 0, pitch: 0, usable: 0.99, yaw: 0)
-        return try picture(p, width: 192, height: 1024)
+        p.camera = shelfCamera
+        p.source = nil
+        return try picture(p, width: kind.isSeal ? 432 : 192, height: kind.isSeal ? 768 : 1024)
     }
 
     func trayPicture(_ pose: Pose) throws -> UIImage {
@@ -261,31 +309,65 @@ final class ToolModel {
 
 /// Only the strip occupied by the brush has a depth buffer. MetalKit coalesces touch
 /// updates at display cadence and sleeps between them, even on a ProMotion screen.
-struct ToolViewport: UIViewRepresentable, Animatable {
+/// Keep interpolation on the SwiftUI view. A representable can get just
+/// the final value while its surrounding layer animates across the screen.
+struct ToolViewport: View, Animatable {
     let model: ToolModel
     var pose: ToolModel.Pose
 
-    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
-        get { .init(pose.camera.zoom, .init(pose.camera.pitch, pose.camera.yaw)) }
+    let revision: Int
+    let onReady: () -> Void
+    private(set) var blend: CGFloat = 1
+
+    typealias Pair = AnimatablePair<CGFloat, CGFloat>
+    var animatableData: AnimatablePair<AnimatablePair<Pair, Pair>, CGFloat> {
+        get {
+            let lens = Pair(pose.camera.zoom, pose.progress)
+            let turn = Pair(pose.camera.pitch, pose.camera.yaw)
+            return .init(.init(lens, turn), CGFloat(revision) - 1 + blend)
+        }
         set {
-            pose.camera.zoom = newValue.first
-            pose.camera.pitch = newValue.second.first
-            pose.camera.yaw = newValue.second.second
+            pose.camera.zoom = newValue.first.first.first
+            pose.progress = newValue.first.first.second
+            pose.camera.pitch = newValue.first.second.first
+            pose.camera.yaw = newValue.first.second.second
+            blend = min(1, max(0, newValue.second - CGFloat(revision) + 1))
         }
     }
+
+    var body: some View {
+        MetalToolView(model: model, pose: pose, revision: revision, blend: blend, onReady: onReady)
+    }
+}
+
+private struct MetalToolView: UIViewRepresentable {
+    let model: ToolModel
+    let pose: ToolModel.Pose
+    let revision: Int
+    let blend: CGFloat
+    let onReady: () -> Void
 
     final class Viewport: MTKView {
         var model: ToolModel?
         var pose: ToolModel.Pose?
+        var onFirstFrame: (() -> Void)?
+        var revision = 0
+        var previous: ToolModel.Pose?
+        var blend: CGFloat = 1
 
         override func draw(_ rect: CGRect) {
             guard let model, let pose, let pass = currentRenderPassDescriptor, let drawable = currentDrawable else { return }
-            model.draw(pose, pass: pass, drawable: drawable)
+            // Keep the still until the GPU finishes the matching first frame.
+            if model.draw(pose, pass: pass, drawable: drawable, previous: previous,
+                          blend: blend, onFrame: onFirstFrame) != nil {
+                onFirstFrame = nil
+            }
         }
     }
 
     func makeUIView(context: Context) -> Viewport {
         let view = Viewport(frame: .zero, device: model.device)
+        view.onFirstFrame = onReady
         view.isPaused = true
         view.enableSetNeedsDisplay = true
         view.isOpaque = false
@@ -302,7 +384,16 @@ struct ToolViewport: UIViewRepresentable, Animatable {
 
     func updateUIView(_ view: Viewport, context: Context) {
         if view.model === model, let old = view.pose, old.finish == pose.finish,
-           old.camera == pose.camera, old.photo === pose.photo { return }
+           old.camera == pose.camera, old.source == pose.source, old.progress == pose.progress,
+           old.photo === pose.photo, view.revision == revision, view.blend == blend { return }
+        // Blend only surface changes, in the same draw as the moving mesh.
+        // Continuous slider edits never allocate a second material or lag the finger.
+        if view.revision != revision {
+            view.previous = view.pose
+            view.revision = revision
+        }
+        view.blend = blend
+        if blend == 1 { view.previous = nil }
         view.model = model
         view.pose = pose
         view.setNeedsDisplay()

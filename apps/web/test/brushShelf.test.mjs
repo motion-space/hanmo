@@ -4,7 +4,18 @@ import { createServer } from 'vite';
 
 // Exercise the actual canvas scroll implementation on a virtual display clock.
 const vite = await createServer({ server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true } });
-const { BrushShelf } = await vite.ssrLoadModule('/src/desk/brushShelf.ts').finally(() => vite.close());
+const { BrushShelf, shelfLayout } = await vite.ssrLoadModule('/src/desk/brushShelf.ts').finally(() => vite.close());
+
+test('a narrow shelf cuts into the last brush, and a wide one fits without scrolling', () => {
+  for (const [width, height] of [[320, 364], [390, 540], [430, 596]]) {
+    const { step, max } = shelfLayout(width, height, 4);
+    const last = (width + max) / 2 + 1.5 * step;
+    assert.ok(last > width && last - width < height * 0.02);
+    assert.ok(last - step + height * 192 / 2048 < width);
+    assert.ok(last - max + height * 192 / 2048 < width);
+  }
+  assert.equal(shelfLayout(920, 525, 4).max, 0);
+});
 
 test('fling uses the last two intervals, unrounded device scale and a time-based decay', () => {
   for (const hz of [60, 120, 240]) {

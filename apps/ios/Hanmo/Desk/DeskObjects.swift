@@ -908,6 +908,7 @@ struct BrushDock: View {
     /// 印章: the seal is in the hand, and everything else back on the rest.
     var sealing = false
     var selectedSeal: Seal?
+    var presenting: StudioItem?
     /// Whether there is the room to write each tool's name beside it.
     var named = true
     /// How far the rest runs on past the tray's rim, out of sight: the brushes lose that much
@@ -1046,6 +1047,8 @@ struct BrushDock: View {
                                 }
                         }
                         LiveBrushHead(kind: kind, inUse: selected, meter: meter, scale: scale)
+                            .opacity(presenting?.id == kind.id ? 0 : 1)
+                            .anchorPreference(key: DeskToolAnchor.self, value: .bounds) { presenting?.id == kind.id ? $0 : nil }
                             .frame(width: m.length + m.ferrule + 26 * scale + slide, height: m.diameter + 8)
                             .shadow(color: .black.opacity(selected ? 0.5 : 0.6), radius: selected ? 7 : 2.5, x: selected ? 5 : 2, y: selected ? 10 : 3)
                     }
@@ -1117,6 +1120,8 @@ private extension BrushDock {
                         .fixedSize()
                 }
                 SealStone(selected: selectedSeal, scale: scale)
+                    .opacity(presenting?.isSeal == true ? 0 : 1)
+                    .anchorPreference(key: DeskToolAnchor.self, value: .bounds) { presenting?.isSeal == true ? $0 : nil }
                     // Its head runs off the end of the rest, as the brushes' handles do.
                     .frame(width: m.bare + 43 * scale + slide, height: m.thickness + 8)
                     .shadow(color: .black.opacity(selected ? 0.5 : 0.6), radius: selected ? 7 : 2.5, x: selected ? 5 : 2, y: selected ? 10 : 3)

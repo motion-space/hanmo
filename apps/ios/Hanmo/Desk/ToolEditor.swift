@@ -10,12 +10,19 @@ struct ToolEditor: View {
     private var home: ToolModel.Camera {
         kind.isSeal ? .init(pitch: 0.31, yaw: 0.56) : .init()
     }
-    let onExit: () -> Void
+    let origin: CGRect
+    let space: Namespace.ID
     let onReady: () -> Void
+    let onExit: () -> Void
+    @State private var started = false
+    @State private var leaving = false
+    @State private var progress: CGFloat = 0
+    @GestureState private var pulling = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var scale
     @State private var model: ToolModel?
     @State private var finish = ToolFinish()
+    @State private var revision = 0
     @State private var photo: CGImage?
     @State private var photoTint: Color?
     @State private var texture: MTLTexture?
@@ -28,7 +35,7 @@ struct ToolEditor: View {
     @State private var reading = false
     @State private var saving = false
     @State private var initial = ToolFinish()
-    @State private var initialHadPhoto = false
+    @State private var initialTexture: MTLTexture?
     @State private var replacedPhoto = false
     @State private var problem: LocalizedStringKey?
     @State private var request: Task<Void, Never>?
@@ -36,14 +43,22 @@ struct ToolEditor: View {
 
     var body: some View {
         GeometryReader { geo in content(geo) }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .interactiveDismissDisabled(saving)
         .persistentSystemOverlays(.hidden)
         .task {
             guard model == nil else { return }
             camera = home
             await prepare()
-            if !Task.isCancelled { onReady() }
+            // A drawable may be unavailable in the background. Keep the
+            // controls reachable even if the device cannot present a frame.
+            try? await Task.sleep(for: .milliseconds(600))
+            if !Task.isCancelled, model != nil { begin() }
+        }
+        .onChanged(of: pulling) { active in
+            if !active && started && !leaving && progress < 1 {
+                withAnimation(motion) { progress = 1 }
+            }
         }
         .onDisappear { if !pickingFile && !pickingPhoto { request?.cancel() } }
         .photosPicker(isPresented: $pickingPhoto, selection: $selection, matching: .images)
@@ -63,6 +78,58 @@ struct ToolEditor: View {
         }
     }
 
+    // One mounted viewport on both legs of the transition. The first live
+    // frame coincides with the shelf photograph. Release it only after landing.
+    private var motion: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .interpolatingSpring(stiffness: 300, damping: 35)
+    }
+
+    private func begin() {
+        guard !started, !leaving else { return }
+        started = true
+        onReady()
+        withAnimation(motion) { progress = 1 }
+    }
+
+    private func leave(saved: Bool = false) {
+        guard !leaving, saved || !saving else { return }
+        leaving = true
+        request?.cancel()
+        if !started { onExit(); return }
+        if !saved, finish != initial || texture !== initialTexture {
+            changeFinish {
+                finish = initial
+                texture = initialTexture
+            }
+        }
+        withAnimation(motion, completionCriteria: .removed) {
+            progress = 0
+        } completion: {
+            onExit()
+        }
+    }
+
+    /// Only the leading edge navigates. Across the rest of the glass a
+    /// horizontal gesture belongs entirely to the object, even at high zoom.
+    private func backGesture(width: CGFloat) -> some Gesture {
+        let reach = min(width * 0.72, 360)
+        return DragGesture(minimumDistance: 6, coordinateSpace: .global)
+            .updating($pulling) { _, state, _ in state = true }
+            .onChanged { drag in
+                guard started, !leaving, !saving, !reading, pinch == 1 else { return }
+                progress = 1 - min(1, max(0, drag.translation.width / max(1, reach)))
+            }
+            .onEnded { drag in
+                guard !leaving, progress < 1 else { return }
+                if progress < 0.55 || drag.predictedEndTranslation.width > reach * 0.62 {
+                    leave()
+                } else {
+                    withAnimation(motion) { progress = 1 }
+                }
+            }
+    }
+
+
     /// The view and the finish have separate state. Looking at the back must never
     /// change the way the saved brush lies on its rest.
     private func content(_ geo: GeometryProxy) -> some View {
@@ -76,6 +143,7 @@ struct ToolEditor: View {
         let centered = (fullHeight + top - bottom) / (2 * fullHeight)
         let shown = ToolModel.Camera(zoom: zoom, pitch: camera.pitch,
                                       usable: usable, center: centered, yaw: camera.yaw)
+        let reveal: CGFloat = model == nil && problem != nil ? 1 : progress
         return ZStack {
             LinearGradient(stops: [.init(color: .black, location: 0.24),
                                    .init(color: tint.opacity(0.045), location: 0.55),
@@ -83,18 +151,19 @@ struct ToolEditor: View {
                            startPoint: .top, endPoint: .bottom)
                 .background(.black).ignoresSafeArea()
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: tint)
+                .opacity(reveal)
             if let model {
                 stage(model, shown, lower: lower)
-                    .ignoresSafeArea().disabled(reading || saving)
-            } else if problem == nil {
-                ProgressView()
-            } else {
+                    .ignoresSafeArea().disabled(!started || reading || saving || leaving)
+            } else if problem != nil {
                 Button("重试") { Task { await prepare() } }
             }
             VStack(spacing: 0) {
                 HStack {
-                    Button { onExit() } label: { glyph(.chevronLeft) }
-                        .accessibilityLabel("取消").disabled(saving)
+                    Button { leave() } label: { glyph(.chevronLeft) }
+                        .accessibilityLabel("取消")
+                        .accessibilityAction(.escape) { leave() }
+                        .disabled(saving)
                     Spacer()
                     Text(kind.title).lineLimit(1).font(.system(size: 18, weight: .semibold, design: .serif))
                     Spacer()
@@ -112,6 +181,7 @@ struct ToolEditor: View {
                     .accessibilityLabel("完成")
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
+                .offset(y: reduceMotion ? 0 : -12 * (1 - reveal))
                 Spacer(minLength: 4)
                 if let problem {
                     Text(problem).font(.footnote).multilineTextAlignment(.center)
@@ -120,9 +190,19 @@ struct ToolEditor: View {
                 }
                 if model != nil {
                     tools(zoom, lower: lower).disabled(reading || saving).padding(.bottom, 12)
+                        .offset(y: reduceMotion ? 0 : 30 * (1 - reveal))
                 }
             }
             .buttonStyle(.plain)
+            .opacity(reveal)
+            .allowsHitTesting(!leaving && reveal == 1)
+            .accessibilityHidden(leaving || reveal == 0)
+        }
+        .overlay(alignment: .leading) {
+            if !reduceMotion {
+                Color.clear.frame(width: 24).contentShape(Rectangle())
+                    .gesture(backGesture(width: geo.size.width))
+            }
         }
         .frame(width: geo.size.width, height: geo.size.height)
         .contentShape(Rectangle())
@@ -131,7 +211,7 @@ struct ToolEditor: View {
         .simultaneousGesture(MagnifyGesture()
             .updating($pinch) { move, zoom, _ in zoom = move.magnification }
             .onEnded { move in
-                guard !reading && !saving else { return }
+                guard started && !pulling && !leaving && !reading && !saving else { return }
                 let zoom = max(lower, camera.zoom) * move.magnification
                 camera.zoom = zoom <= lower ? 0 : min(2, zoom)
             })
@@ -140,14 +220,21 @@ struct ToolEditor: View {
     private func stage(_ model: ToolModel, _ cameraNow: ToolModel.Camera, lower: CGFloat) -> some View {
         GeometryReader { geo in
             let height = geo.size.height
-            let pose = ToolModel.Pose(finish: finish, photo: texture, camera: cameraNow)
-            ToolViewport(model: model, pose: pose)
+            let region = geo.frame(in: .named(space))
+            let source = ToolModel.Source(center: (origin.midY - region.minY) / max(1, height),
+                                          height: origin.height / max(1, height))
+            let amount = reduceMotion ? 1 : progress
+            let pose = ToolModel.Pose(finish: finish, photo: texture, camera: cameraNow,
+                                      source: source, progress: amount)
+            ToolViewport(model: model, pose: pose, revision: revision, onReady: begin)
                 .frame(width: min(geo.size.width, ceil(height * (kind.isSeal ? 0.94 : 0.27))), height: height)
+                .offset(x: (origin.midX - region.midX) * (1 - amount))
+                .opacity(reduceMotion ? progress : 1)
                 .frame(maxWidth: .infinity)
                 .overlay {
                     TurnSurface { delta in
-                        guard pinch == 1 else { return }
-                        camera.yaw = (camera.yaw + delta.x / 84).truncatingRemainder(dividingBy: 2 * .pi)
+                        guard pinch == 1, !pulling, !leaving, started, !reading, !saving else { return }
+                        camera.yaw = (camera.yaw + delta.x / 84).remainder(dividingBy: 2 * .pi)
                         camera.pitch = min(.pi / 2, max(-.pi / 2, camera.pitch + delta.y / 125))
                     }
                 }
@@ -172,6 +259,13 @@ struct ToolEditor: View {
             .frame(width: 44, height: 44).contentShape(Rectangle())
     }
 
+    private func changeFinish(_ apply: () -> Void) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.19)) {
+            apply()
+            revision += 1
+        }
+    }
+
     private var picker: some View {
         Button { options = true } label: { glyph(.photo) }
             .accessibilityLabel(photo == nil ? "图片" : "换一张图片")
@@ -181,12 +275,14 @@ struct ToolEditor: View {
                 if photo != nil {
                     Button("放回正中") { finish.zoom = 1; finish.shift = 0 }
                     Button("移除贴图", role: .destructive) {
-                        photo = nil
-                        photoTint = nil
-                        texture = nil
-                        finish.zoom = 1
-                        finish.shift = 0
-                        problem = nil
+                        changeFinish {
+                            photo = nil
+                            photoTint = nil
+                            texture = nil
+                            finish.zoom = 1
+                            finish.shift = 0
+                            problem = nil
+                        }
                     }
                 }
             }
@@ -226,6 +322,7 @@ struct ToolEditor: View {
                         Button { changeView(lower) } label: {
                             Text(verbatim: "\(Int((zoom * 100).rounded()))%")
                                 .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                .contentTransition(.numericText(value: zoom * 100))
                                 .frame(width: 56, height: 44).contentShape(Capsule())
                         }.accessibilityLabel(zoom <= lower ? "查看细节" : "查看全貌")
                         PanelSlider(title: nil, value: Binding(get: { zoom }, set: { camera.zoom = $0 <= lower ? 0 : $0 }),
@@ -280,7 +377,7 @@ struct ToolEditor: View {
                 }
             } else {
                 picker
-                Button { placing.toggle() } label: {
+                Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { placing.toggle() } } label: {
                     HStack(spacing: 4) {
                         Text(placing ? "位置" : "大小")
                         IconView(.swap, size: 16)
@@ -298,13 +395,22 @@ struct ToolEditor: View {
     private func swatch(_ material: ToolFinish.Material) -> some View {
         let selected = finish.material == material
         return Button {
-            finish.material = material
-            problem = nil
+            guard !selected else { return }
+            changeFinish {
+                finish.material = material
+                problem = nil
+            }
         } label: {
             Image(uiImage: model?.swatch(material) ?? UIImage())
                 .resizable().scaledToFill().frame(width: 30, height: 30).clipShape(Circle())
                 .overlay(Circle().strokeBorder(.white.opacity(0.13), lineWidth: 0.5))
-                .padding(4).overlay(Circle().strokeBorder(.white, lineWidth: selected ? 1.5 : 0))
+                .padding(4)
+                .overlay {
+                    if selected {
+                        Circle().strokeBorder(.white, lineWidth: 1.5)
+                            .matchedGeometryEffect(id: "material", in: tabs)
+                    }
+                }
                 .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .accessibilityLabel(Text(material.name))
@@ -324,7 +430,7 @@ struct ToolEditor: View {
                 initial = saved
                 photo = image
                 photoTint = image.flatMap(ToolFinish.tint)
-                initialHadPhoto = image != nil
+                initialTexture = texture
             } catch {
                 problem = "这张图片读不出来，换一张试试。"
             }
@@ -335,7 +441,7 @@ struct ToolEditor: View {
     }
 
     private func take(_ data: @escaping @Sendable () async throws -> Data?) {
-        guard let model, !reading, !saving else { return }
+        guard let model, !reading, !saving, !leaving else { return }
         reading = true
         problem = nil
         request = Task {
@@ -348,12 +454,14 @@ struct ToolEditor: View {
                     return (picture, try model.texture(picture))
                 }.value
                 try Task.checkCancellation()
-                finish = ToolFinish(material: finish.material)
-                placing = false
-                replacedPhoto = true
-                photo = image
-                photoTint = ToolFinish.tint(image)
-                texture = surface
+                changeFinish {
+                    finish = ToolFinish(material: finish.material)
+                    placing = false
+                    replacedPhoto = true
+                    photo = image
+                    photoTint = ToolFinish.tint(image)
+                    texture = surface
+                }
             } catch {
                 if !Task.isCancelled { problem = "这张图片读不出来，换一张试试。" }
             }
@@ -361,15 +469,15 @@ struct ToolEditor: View {
     }
 
     private func save() {
-        guard let model, !reading, !saving else { return }
-        guard finish != initial || initialHadPhoto != (photo != nil) || (photo != nil && replacedPhoto) else { onExit(); return }
+        guard let model, !reading, !saving, !leaving else { return }
+        guard finish != initial || (initialTexture != nil) != (photo != nil) || (photo != nil && replacedPhoto) else { leave(saved: true); return }
         saving = true
         let pose = ToolModel.Pose(finish: finish, photo: texture)
         Task {
             do {
                 let still = try await ToolFinishStore.shared.save(model, pose: pose, photo: photo)
                 ToolPictures.shared.publish(still, for: kind)
-                onExit()
+                leave(saved: true)
             } catch {
                 problem = "没能保存，请检查设备的存储空间"
                 saving = false

@@ -13,7 +13,8 @@ struct BrushUniforms {
     float4 turn;      // cos, sin, shaft start, reciprocal circumference
     float4 pitch;     // cos, sin, pivot along the shaft, reciprocal camera distance
     float4 pattern;   // scale, shift, aspect, has image
-    float4 surface;   // finish
+    float4 surface;   // finish, face width, previous finish, interpolation
+    float4 previousPattern;
 };
 
 struct BrushPoint {
@@ -41,7 +42,8 @@ vertex BrushPoint brushModelVertex(uint id [[vertex_id]], const device BrushVert
 }
 
 fragment float4 brushModelFragment(BrushPoint p [[stage_in]], constant BrushUniforms &u [[buffer(1)]],
-                                   texture2d<float> image [[texture(0)]], texture2d<float> atlas [[texture(1)]]) {
+                                   texture2d<float> image [[texture(0)]], texture2d<float> atlas [[texture(1)]],
+                                   texture2d<float> previous [[texture(3)]]) {
     constexpr sampler tile(filter::linear, mip_filter::linear, address::mirrored_repeat);
     constexpr sampler surface(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
     bool printed = u.pattern.w > 0;
@@ -50,7 +52,15 @@ fragment float4 brushModelFragment(BrushPoint p [[stage_in]], constant BrushUnif
     float4 photo = float4(0);
     if (p.part == 1 && printed) photo = image.sample(tile, wrapPhoto(local, u.pattern));
     float3 base = atlas.sample(surface, brushAtlas(p.part, p.uv)).rgb;
-    return float4(brushFinish(p.part, normalize(p.normal), local, base, int(u.surface.x), photo), 1);
+    float3 normal = normalize(p.normal);
+    float3 result = brushFinish(p.part, normal, local, base, int(u.surface.x), photo);
+    if (u.surface.w < 1 && (p.part == 1 || p.part >= 5)) {
+        float4 old = float4(0);
+        if (p.part == 1 && u.previousPattern.w > 0)
+            old = previous.sample(tile, wrapPhoto(local, u.previousPattern));
+        result = mix(brushFinish(p.part, normal, local, base, int(u.surface.z), old), result, u.surface.w);
+    }
+    return float4(result, 1);
 }
 
 // The seal uses the Blender mesh already used by SealStoneView. Its axis is Z,
@@ -83,9 +93,17 @@ vertex StonePoint studioStoneVertex(uint id [[vertex_id]], const device StoneVer
     return {clip, p, v.uv, eye};
 }
 
+static float3 stoneFinish(float z, float3 shade, float2 local, float3 base, int finish, float4 photo) {
+    if (z >= 1.985 && finish == 0) return base;
+    float3 decorated = brushFinish(1, shade, local, base, finish, photo);
+    float detail = dot(base, float3(0.3, 0.55, 0.15));
+    if (finish > 0 || photo.a > 0) decorated *= clamp(0.45 + detail, 0.3, 1.26);
+    return decorated;
+}
+
 fragment float4 studioStoneFragment(StonePoint p [[stage_in]], constant BrushUniforms &u [[buffer(1)]],
                                     texture2d<float> image [[texture(0)]], texture2d<float> jade [[texture(1)]],
-                                    texture2d<float> mask [[texture(2)]]) {
+                                    texture2d<float> mask [[texture(2)]], texture2d<float> previous [[texture(3)]]) {
     constexpr sampler tile(filter::linear, mip_filter::linear, address::mirrored_repeat);
     constexpr sampler once(filter::linear, mip_filter::linear, address::clamp_to_edge);
     float3 pos = p.stone;
@@ -110,9 +128,12 @@ fragment float4 studioStoneFragment(StonePoint p [[stage_in]], constant BrushUni
     // The fine carved detail already carries Cycles lighting. A second faceted
     // highlight would make the decimated lion read as a set of flat triangles.
     float3 shade = preview && pos.z < 1.985 ? float3(n.y, n.x, n.z) : float3(0, 0, 1);
-    if (pos.z >= 1.985 && u.surface.x == 0) return float4(base, 1);
-    float3 decorated = brushFinish(1, shade, local, base, int(u.surface.x), photo);
-    float detail = dot(base, float3(0.3, 0.55, 0.15));
-    if (u.surface.x > 0 || photo.a > 0) decorated *= clamp(0.45 + detail, 0.3, 1.26);
+    float3 decorated = stoneFinish(pos.z, shade, local, base, int(u.surface.x), photo);
+    if (u.surface.w < 1) {
+        float4 old = float4(0);
+        if (u.previousPattern.w > 0 && pos.z < 1.98)
+            old = previous.sample(tile, wrapPhoto(local, u.previousPattern));
+        decorated = mix(stoneFinish(pos.z, shade, local, base, int(u.surface.z), old), decorated, u.surface.w);
+    }
     return float4(mix(base, decorated, smoothstep(0.028, 0.045, pos.z)), 1);
 }

@@ -102,8 +102,8 @@ struct RootView: View {
                 DeskView(artwork: work, shown: deskOpaque, sheetShown: sheetRevealed,
                          onCanvasFrame: { canvasMoved($0, aspect: $1) }, onLaid: { deskLaid() }) { dismiss(work.id) }
                     .id(work.id)
-                    // Nothing inside the desk takes part in the flight's animation.
-                    .transaction { $0.animation = nil }
+                    // Isolate the sheet flight, but let the desk's own gestures animate.
+                    .transaction(value: deskShown) { $0.animation = nil }
                     .opacity(deskShown ? 1 : 0)
                     .allowsHitTesting(deskShown)
                     .zIndex(1)

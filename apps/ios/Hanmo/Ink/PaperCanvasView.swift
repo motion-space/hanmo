@@ -1577,11 +1577,19 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     // MARK: Rendering
 
+    /// The tool gallery covers the whole sheet. Preserve snow, ink and the
+    /// simulation state without submitting invisible frames underneath it.
+    var coveredByStudio = false {
+        didSet {
+            if coveredByStudio { isPaused = true } else { wake() }
+        }
+    }
+
     /// `full` when anything but the brush changed the picture: the whole view is drawn again,
     /// not just where the ink is moving.
     private func wake(full: Bool = true) {
         if full { needsFull = true }
-        guard let renderer, renderer.width > 0 else { return }
+        guard !coveredByStudio, let renderer, renderer.width > 0 else { return }
         // Whatever woke the view wants an answer at once, not at the drying rate.
         if preferredFramesPerSecond != 120 { preferredFramesPerSecond = 120 }
         lastActivity = CACurrentMediaTime()

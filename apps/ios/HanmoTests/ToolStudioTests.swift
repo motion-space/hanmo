@@ -3,6 +3,57 @@ import UIKit
 @testable import Hanmo
 
 final class ToolStudioTests: XCTestCase {
+    func testFlightMatchesTheSavedPortraitAndReturnsByTheShortArc() throws {
+        let tools = BrushKind.presets.map(StudioItem.brush) + Seal.builtIn.map(StudioItem.seal)
+        for item in tools {
+            let model = try ToolModel(item)
+            let shelf = model.projection(model.shelfCamera)
+            let source = ToolModel.Source(center: 0.54, height: item.isSeal ? 0.32 : 0.57)
+            let view = ToolModel.Camera(zoom: 1.23, pitch: 0.48, usable: 0.65, center: 0.46,
+                                        yaw: model.shelfCamera.yaw + 4 * .pi - 0.24)
+            let detail = model.projection(view)
+            let origin = model.projection(view, from: source, progress: 0)
+            XCTAssertEqual(origin.center, source.center)
+            XCTAssertEqual(origin.scale, shelf.scale * source.height, accuracy: 1e-8)
+            XCTAssertEqual(origin.pivot, shelf.pivot, accuracy: 1e-6)
+            XCTAssertEqual(origin.pitch, shelf.pitch, accuracy: 1e-8)
+            XCTAssertEqual(origin.yaw, shelf.yaw, accuracy: 1e-8)
+            var last = origin
+            for i in 1...120 {
+                let travel = CGFloat(i) / 120
+                let pose = model.projection(view, from: source, progress: travel)
+                XCTAssertFalse(pose.scale < last.scale)
+                XCTAssertEqual(pose.scale * pose.pivot, (1 - travel) * origin.scale * origin.pivot
+                               + travel * detail.scale * detail.pivot, accuracy: 1e-6)
+                XCTAssertLessThan(abs(sin(pose.yaw) - sin(last.yaw)), 0.003)
+                last = pose
+            }
+            XCTAssertEqual(last.scale, detail.scale)
+            XCTAssertEqual(last.pivot, detail.pivot)
+            XCTAssertEqual(last.center, detail.center)
+            // The live first frame, at the same resolution as the on-disk portrait.
+            let size = item.isSeal ? (432, 768) : (192, 1024)
+            let sameSize = ToolModel.Source(center: 0.5, height: 1)
+            let pose = ToolModel.Pose(finish: .init(), photo: nil, camera: view, source: sameSize, progress: 0)
+            let first = try model.picture(pose, width: size.0, height: size.1)
+            XCTAssertEqual(first.pngData(), try model.gallery(pose).pngData(), item.id)
+        }
+    }
+
+
+    func testShelfShowsPartOfTheNextStoneOnlyWhenItOverflows() {
+        for size in [CGSize(width: 320, height: 568), CGSize(width: 402, height: 778),
+                     CGSize(width: 768, height: 1024), CGSize(width: 1194, height: 834)] {
+            let layout = ToolRowLayout(size: size, brushes: 4, seals: 7)
+            let end = layout.margin + layout.brushWidth * 4
+            XCTAssertLessThan(end, size.width)
+            let visible = ((size.width - end) / layout.sealWidth).truncatingRemainder(dividingBy: 1)
+            XCTAssertEqual(visible, 0.40, accuracy: 1e-6)
+        }
+        let wide = ToolRowLayout(size: CGSize(width: 1440, height: 460), brushes: 4, seals: 7)
+        XCTAssertEqual(2 * wide.margin + 4 * wide.brushWidth + 7 * wide.sealWidth, 1440, accuracy: 1e-6)
+    }
+
     func testBrushProfilesAndPortraits() throws {
         let stops = ["xiaokai": 44, "zhongkai": 51, "dakai": 56, "dou": 78]
         for brush in BrushKind.presets {
