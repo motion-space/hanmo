@@ -566,115 +566,115 @@
         }
       }
     },
-    "视角" : {
+    "重置视角" : {
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ansicht"
+            "value" : "Ansicht zurücksetzen"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "View"
+            "value" : "Reset View"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vista"
+            "value" : "Restablecer vista"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vue"
+            "value" : "Réinitialiser la vue"
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "दृश्य"
+            "value" : "दृश्य रीसेट करें"
           }
         },
         "id" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tampilan"
+            "value" : "Atur ulang tampilan"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vista"
+            "value" : "Reimposta vista"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "視点"
+            "value" : "視点をリセット"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "시점"
+            "value" : "시점 재설정"
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Beeld"
+            "value" : "Weergave herstellen"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Widok"
+            "value" : "Resetuj widok"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vista"
+            "value" : "Redefinir visualização"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вид"
+            "value" : "Сбросить вид"
           }
         },
         "th" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "มุมมอง"
+            "value" : "รีเซ็ตมุมมอง"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Görünüm"
+            "value" : "Görünümü sıfırla"
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вигляд"
+            "value" : "Скинути вигляд"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Góc nhìn"
+            "value" : "Đặt lại góc nhìn"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "視角"
+            "value" : "重設視角"
           }
         }
       }

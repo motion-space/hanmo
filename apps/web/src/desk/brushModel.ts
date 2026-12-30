@@ -4,29 +4,31 @@ import { formats, maxTextureSize, Program, Target, type GL } from '@hanmo/render
 import finishShader from '../../../ios/Hanmo/Shaders/BrushFinish.h?raw';
 import { host } from '../host';
 import { materials, type Finish } from './brushFinish';
+import { sideways, upright, type View } from './brushOrbit';
 
 const vertex = `#version 300 es
+#define BRUSH_VERTEX
+#define float3 vec3
+#define float4 vec4
+${finishShader}
 layout(location=0) in vec4 position;
 layout(location=1) in vec4 normal;
 layout(location=2) in vec2 texCoord;
-uniform vec3 frame;
+uniform vec4 frame;
 uniform vec4 turn;
-uniform vec4 pitch;
+uniform vec4 rotation;
 centroid out vec3 n;
 centroid out vec2 uv;
 out float along;
 flat out int part;
 void main() {
   vec3 p = position.xyz / vec3(80, 1600, 1600);
-  mat2 spin = mat2(turn.x, -turn.y, turn.y, turn.x);
-  mat2 tilt = mat2(pitch.x, -pitch.y, pitch.y, pitch.x);
-  vec2 section = spin * p.yz;
-  vec2 yz = tilt * vec2(p.x - pitch.z, section.y);
-  float w = 1.0 - yz.y * pitch.w;
+  vec3 eye = turnTool(vec3(p.x - frame.z, p.yz), rotation);
+  vec2 at = mat2(turn.x, -turn.y, turn.y, turn.x) * eye.yx;
+  float w = 1.0 - eye.z * frame.w;
   // Texture row zero is the top. WebGL's clip depth runs from -w to w.
-  gl_Position = vec4(section.x * frame.x, yz.x * frame.y - frame.z * w, -yz.y / 1024.0, w);
-  n = vec3(normal.x, spin * normal.yz);
-  n.xz = tilt * n.xz;
+  gl_Position = vec4(at * frame.xy, -eye.z / 1024.0, w);
+  n = turnTool(normal.xyz, rotation);
   uv = texCoord;
   along = (p.x - turn.z) * turn.w;
   part = int(position.w);
@@ -69,11 +71,10 @@ void main() {
   color = vec4(result, 1);
 }`;
 
-export interface Camera {
-  yaw: number;
-  pitch: number;
-  zoom: number;
-  center: number;
+export interface Camera extends View {
+  roll: number;
+  stripScale: number;
+  availableWidth: number;
   usable: number;
   shelf?: { height: number; progress: number };
 }
@@ -249,11 +250,12 @@ export class BrushModel {
     // A single depth target survives the entire move. Project the selected
     // item's exact shelf size and camera, then move its centre to the ferrule.
     const start = (1 - travel) * (camera.shelf?.height ?? 0) * this.scale(0.99) * this.minimum(0.99);
-    const end = travel * this.scale(camera.usable) * zoom;
+    const span = Math.min(1, Math.abs(sideways(camera.rotation)) + 0.12);
+    const fit = Math.min(1, camera.availableWidth / (camera.usable * span));
+    const end = travel * this.scale(camera.usable) * zoom * (fit + (1 - fit) * close);
     const middle = (this.length + this.tip) / 2;
     const pivot = middle + (this.lip - middle) * close * end / (start + end);
-    const pixels = target.height * (start + end);
-    const a = Math.atan2(Math.sin(camera.yaw), Math.cos(camera.yaw)) * travel, t = camera.pitch * travel;
+    const pixels = target.height * camera.stripScale * (start + end);
     gl.bindFramebuffer(gl.FRAMEBUFFER, surface.fbo);
     gl.disable(gl.SCISSOR_TEST);
     gl.clearColor(0, 0, 0, 0);
@@ -264,9 +266,9 @@ export class BrushModel {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.bindVertexArray(this.vao);
     const old = this.before;
-    this.program.use().f3('frame', 2 * pixels / target.width, 2 * pixels / target.height, 1 - 2 * camera.center)
-      .f4('turn', [Math.cos(a), Math.sin(a), this.start, 1 / (2 * Math.PI * this.radius)])
-      .f4('pitch', [Math.cos(t), Math.sin(t), pivot, travel * close * 0.72 / this.length])
+    this.program.use().f4('frame', [2 * pixels / target.width, 2 * pixels / target.height, pivot, travel * close * 0.72 / this.length])
+      .f4('turn', [Math.cos(camera.roll), Math.sin(camera.roll), this.start, 1 / (2 * Math.PI * this.radius)])
+      .f4('rotation', camera.rotation)
       .f4('pattern', [f.zoom, f.shift, this.aspect, +!!this.texture]).i1('material', materials.indexOf(f.material))
       .f1('blend', old ? blend : 1).i1('previousMaterial', materials.indexOf(old?.finish.material ?? 'original'))
       .f4('previousPattern', old ? [old.finish.zoom, old.finish.shift, old.aspect, +!!old.texture] : [1, 0, 1, 0])
@@ -306,7 +308,7 @@ export class BrushModel {
     const surface = this.createSurface(w, h);
     const pixels = new ImageData(w, h);
     try {
-      this.render(f, { center: 0.5, usable: 0.99, zoom, yaw: 0, pitch: 0 }, surface);
+      this.render(f, { rotation: upright, roll: 0, stripScale: 1, availableWidth: 2, usable: 0.99, zoom }, surface);
       gl.bindFramebuffer(gl.FRAMEBUFFER, surface.target.fbo);
       gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(pixels.data.buffer));
       if (gl.isContextLost()) throw new Error('Context lost');

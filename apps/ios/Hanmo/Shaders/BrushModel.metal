@@ -10,8 +10,9 @@ struct BrushVertex {
 
 struct BrushUniforms {
     float4 frame;     // clip scale, optical centre, upright or on the tray
-    float4 turn;      // cos, sin, shaft start, reciprocal circumference
-    float4 pitch;     // cos, sin, pivot along the shaft, reciprocal camera distance
+    float4 rotation;  // unit quaternion in camera coordinates
+    float4 turn;      // strip cos, sin, shaft start, reciprocal circumference
+    float4 optics;    // pivot along the shaft, reciprocal camera distance
     float4 pattern;   // scale, shift, aspect, has image
     float4 surface;   // finish, face width, previous finish, interpolation
     float4 previousPattern;
@@ -29,16 +30,14 @@ vertex BrushPoint brushModelVertex(uint id [[vertex_id]], const device BrushVert
                                    constant BrushUniforms &u [[buffer(1)]]) {
     BrushVertex v = vertices[id];
     float3 p = float3(v.position.xyz) / float3(80, 1600, 1600);
-    float2x2 spin(float2(u.turn.x, -u.turn.y), u.turn.yx);
-    float2x2 tilt(float2(u.pitch.x, -u.pitch.y), u.pitch.yx);
-    float2 crossSection = spin * p.yz;
-    float2 yz = tilt * float2(p.x - u.pitch.z, crossSection.y);
-    float w = 1.0 - yz.y * u.pitch.w;
-    float2 xy = u.frame.w == 0 ? float2(crossSection.x * u.frame.x, u.frame.z * w - yz.x * u.frame.y)
-                               : float2(p.x * u.frame.x - 1.0, crossSection.x * u.frame.y);
-    float3 n = float3(float(v.normal.x), spin * float2(v.normal.yz));
-    n.xz = tilt * n.xz;
-    return {float4(xy, 0.5 * w - yz.y / 2048.0, w), n, float2(v.uv), p.x, v.position.w};
+    float3 eye = turnTool(float3(p.x - u.optics.x, p.yz), u.rotation);
+    float2x2 strip(float2(u.turn.x, -u.turn.y), u.turn.yx);
+    float2 at = strip * eye.yx;
+    float w = 1.0 - eye.z * u.optics.y;
+    float2 xy = u.frame.w == 0 ? float2(at.x * u.frame.x, u.frame.z * w - at.y * u.frame.y)
+                               : float2(p.x * u.frame.x - 1.0, p.y * u.frame.y);
+    float3 n = turnTool(float3(v.normal.xyz), u.rotation);
+    return {float4(xy, 0.5 * w - eye.z / 2048.0, w), n, float2(v.uv), p.x, v.position.w};
 }
 
 fragment float4 brushModelFragment(BrushPoint p [[stage_in]], constant BrushUniforms &u [[buffer(1)]],
@@ -77,13 +76,9 @@ vertex StonePoint studioStoneVertex(uint id [[vertex_id]], const device StoneVer
                                     constant BrushUniforms &u [[buffer(1)]]) {
     StoneVertex v = vertices[id];
     float3 p = v.xyz;
-    float2x2 spin(float2(u.turn.x, -u.turn.y), u.turn.yx);
-    float2x2 tilt(float2(u.pitch.x, -u.pitch.y), u.pitch.yx);
-    float2 section = spin * float2(p.x, -p.y);
-    float2 yz = tilt * float2(1.34 - p.z, section.y);
-    float3 eye = float3(section.x, yz);
-    float w = 1.0 - 0.13 * yz.y;
-    float4 clip = float4(section.x * u.frame.x, u.frame.z * w - yz.x * u.frame.y, 0.5 * w - yz.y * 0.20, w);
+    float3 eye = turnTool(float3(1.34 - p.z, p.x, -p.y), u.rotation).yxz;
+    float w = 1.0 - 0.13 * eye.z;
+    float4 clip = float4(eye.x * u.frame.x, u.frame.z * w - eye.y * u.frame.y, 0.5 * w - eye.z * 0.20, w);
     if (u.frame.w == 1.0) {
         // Same orthographic camera as design/seal/render_art.py:seal_side.
         clip = float4((p.z + 0.03) / 1.43 - 1.0, p.y / 0.63, 0.5 + p.x * 0.4, 1.0);

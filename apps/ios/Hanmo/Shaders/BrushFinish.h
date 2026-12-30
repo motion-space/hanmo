@@ -1,5 +1,11 @@
 // Shared with WebGL. All lighting is evaluated in the viewer's frame. The Blender
 // bake holds albedo only, so reflections stay with the light as the brush turns.
+float3 turnTool(float3 point, float4 q) {
+    float3 v = 2.0 * cross(q.xyz, point);
+    return point + q.w * v + cross(q.xyz, v);
+}
+
+#ifndef BRUSH_VERTEX
 float2 brushAtlas(int part, float2 uv) {
     float2 band = part == 0 ? float2(0, 896) :
                   part == 1 ? float2(896, 896) : part == 2 ? float2(1792, 160) :
@@ -116,3 +122,4 @@ float3 brushFinish(int part, float3 n, float2 local, float3 base, int finish, fl
     float3 highlight = mix(float3(1.0, 0.86, 0.66), float3(0.94, 0.94, 0.92), fresnel);
     return (brass * reflection + highlight * (spec + rim)) * (0.55 + 0.45 * edge);
 }
+#endif

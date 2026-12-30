@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import simd
 @testable import Hanmo
 
 final class ToolStudioTests: XCTestCase {
@@ -9,15 +10,17 @@ final class ToolStudioTests: XCTestCase {
             let model = try ToolModel(item)
             let shelf = model.projection(model.shelfCamera)
             let source = ToolModel.Source(center: 0.54, height: item.isSeal ? 0.32 : 0.57)
-            let view = ToolModel.Camera(zoom: 1.23, pitch: 0.48, usable: 0.65, center: 0.46,
-                                        yaw: model.shelfCamera.yaw + 4 * .pi - 0.24)
+            var view = model.shelfCamera
+            view.zoom = 1.23
+            view.usable = 0.65
+            view.center = 0.46
+            view.turn(dx: 100 * (4 * .pi - 0.24), dy: 0)
             let detail = model.projection(view)
             let origin = model.projection(view, from: source, progress: 0)
             XCTAssertEqual(origin.center, source.center)
             XCTAssertEqual(origin.scale, shelf.scale * source.height, accuracy: 1e-8)
             XCTAssertEqual(origin.pivot, shelf.pivot, accuracy: 1e-6)
-            XCTAssertEqual(origin.pitch, shelf.pitch, accuracy: 1e-8)
-            XCTAssertEqual(origin.yaw, shelf.yaw, accuracy: 1e-8)
+            XCTAssertEqual(abs(simd_dot(origin.rotation.vector, shelf.rotation.vector)), 1, accuracy: 1e-8)
             var last = origin
             for i in 1...120 {
                 let travel = CGFloat(i) / 120
@@ -25,7 +28,7 @@ final class ToolStudioTests: XCTestCase {
                 XCTAssertFalse(pose.scale < last.scale)
                 XCTAssertEqual(pose.scale * pose.pivot, (1 - travel) * origin.scale * origin.pivot
                                + travel * detail.scale * detail.pivot, accuracy: 1e-6)
-                XCTAssertLessThan(abs(sin(pose.yaw) - sin(last.yaw)), 0.003)
+                XCTAssertLessThan(simd_length(pose.rotation.vector - last.rotation.vector), 0.002)
                 last = pose
             }
             XCTAssertEqual(last.scale, detail.scale)
@@ -40,6 +43,39 @@ final class ToolStudioTests: XCTestCase {
         }
     }
 
+
+    func testFreeOrbitAndResetAreContinuousAcrossPolesAndMultipleTurns() {
+        let home = ToolModel.Camera()
+        var camera = ToolModel.Camera(zoom: 0.51, pitch: 0, yaw: 0)
+        camera.turn(dx: 0, dy: .pi * 100)
+        XCTAssertEqual(camera.rotation.act(SIMD3(1, 0, 0)).x, -1, accuracy: 1e-9)
+        camera.turn(dx: 0, dy: 0, twist: .pi / 2)
+        XCTAssertEqual(camera.rotation.act(SIMD3(1, 0, 0)).y, 1, accuracy: 1e-9)
+        for _ in 0..<400 { camera.turn(dx: 10, dy: 4, twist: 0.02) }
+        var previous = camera
+        for step in 1...120 {
+            let current = camera.toward(home, fraction: Double(step) / 120)
+            XCTAssertEqual(simd_length(current.rotation.vector), 1, accuracy: 1e-8)
+            XCTAssertGreaterThan(abs(simd_dot(current.rotation.vector, previous.rotation.vector)), 0.9996)
+            XCTAssertGreaterThanOrEqual(current.zoom, previous.zoom)
+            XCTAssertLessThanOrEqual(current.zoom, 1)
+            previous = current
+        }
+        XCTAssertEqual(previous, home)
+    }
+
+    func testPatternScalePositionAndNeutralStops() {
+        for axis in [PatternAxis.size, .position] {
+            XCTAssertEqual(axis.value(at: -2, travel: 90), axis.range.lowerBound)
+            XCTAssertEqual(axis.value(at: 2, travel: 90), axis.range.upperBound)
+            XCTAssertEqual(axis.value(at: axis.fraction(axis.neutral) + 0.02, travel: 90), axis.neutral)
+            let readings = (0...100).map { axis.value(at: Double($0) / 100, travel: 90) }
+            XCTAssertEqual(readings, readings.sorted())
+        }
+        XCTAssertEqual(PatternAxis.size.value(at: 2.0 / 3, travel: 90), 2)
+        XCTAssertEqual(PatternAxis.size.reading(1), "100%")
+        XCTAssertEqual(PatternAxis.position.reading(0.34), "+34%")
+    }
 
     func testShelfShowsPartOfTheNextStoneOnlyWhenItOverflows() {
         for size in [CGSize(width: 320, height: 568), CGSize(width: 402, height: 778),

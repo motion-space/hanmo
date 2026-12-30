@@ -164,7 +164,11 @@ struct DeskView: View {
                 // What follows the system (felt and a tray set to 自动) still can.
                 .environment(\.systemScheme, systemScheme)
         }
-        .overlay { dockLayer }
+        .overlay {
+            dockLayer
+                .accessibilityElement(children: .contain)
+                .accessibilityHidden(studio != nil)
+        }
         // Over the tray as well: the old sheet is lifted clear of it all.
         .overlay { if let swap { PaperSwapOverlay(swap: swap).id(swap.id) } }
         // 特效：光影 falls on everything on the desk, the tray and what lies in it too.

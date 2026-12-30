@@ -26,8 +26,9 @@ struct ToolEditor: View {
     @State private var photo: CGImage?
     @State private var photoTint: Color?
     @State private var texture: MTLTexture?
-    @State private var camera = ToolModel.Camera()
-    @State private var placing = false
+    @State private var orbit = ToolOrbit()
+    @GestureState private var pinch: CGFloat = 1
+    private var canInspect: Bool { started && !leaving && !reading && !saving }
     @State private var pickingPhoto = false
     @State private var options = false
     @State private var pickingFile = false
@@ -39,7 +40,6 @@ struct ToolEditor: View {
     @State private var replacedPhoto = false
     @State private var problem: LocalizedStringKey?
     @State private var request: Task<Void, Never>?
-    @GestureState private var pinch: CGFloat = 1
 
     var body: some View {
         GeometryReader { geo in content(geo) }
@@ -48,7 +48,7 @@ struct ToolEditor: View {
         .persistentSystemOverlays(.hidden)
         .task {
             guard model == nil else { return }
-            camera = home
+            orbit.camera = home
             await prepare()
             // A drawable may be unavailable in the background. Keep the
             // controls reachable even if the device cannot present a frame.
@@ -60,7 +60,10 @@ struct ToolEditor: View {
                 withAnimation(motion) { progress = 1 }
             }
         }
-        .onDisappear { if !pickingFile && !pickingPhoto { request?.cancel() } }
+        .onDisappear {
+            orbit.stop()
+            if !pickingFile && !pickingPhoto { request?.cancel() }
+        }
         .photosPicker(isPresented: $pickingPhoto, selection: $selection, matching: .images)
         .onChanged(of: selection) { item in
             guard let item else { return }
@@ -94,6 +97,7 @@ struct ToolEditor: View {
     private func leave(saved: Bool = false) {
         guard !leaving, saved || !saving else { return }
         leaving = true
+        orbit.stop()
         request?.cancel()
         if !started { onExit(); return }
         if !saved, finish != initial || texture !== initialTexture {
@@ -116,7 +120,8 @@ struct ToolEditor: View {
         return DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .updating($pulling) { _, state, _ in state = true }
             .onChanged { drag in
-                guard started, !leaving, !saving, !reading, pinch == 1 else { return }
+                guard canInspect, pinch == 1 else { return }
+                orbit.stop()
                 progress = 1 - min(1, max(0, drag.translation.width / max(1, reach)))
             }
             .onEnded { drag in
@@ -138,11 +143,9 @@ struct ToolEditor: View {
         let bottom = geo.safeAreaInsets.bottom + 136
         let usable = max(0.12, (fullHeight - top - bottom) / fullHeight)
         let lower = model?.minimum(usable) ?? 0.2
-        let start = camera.zoom == 0 ? lower : max(lower, camera.zoom)
-        let zoom = min(2, max(lower, start * (reading || saving ? 1 : pinch)))
-        let centered = (fullHeight + top - bottom) / (2 * fullHeight)
-        let shown = ToolModel.Camera(zoom: zoom, pitch: camera.pitch,
-                                      usable: usable, center: centered, yaw: camera.yaw)
+        let zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * (canInspect ? pinch : 1)))
+        let shown = orbit.camera.framed(zoom, usable: usable, center: (fullHeight + top - bottom) / (2 * fullHeight),
+                                        width: (geo.size.width - 32) / fullHeight)
         let reveal: CGFloat = model == nil && problem != nil ? 1 : progress
         return ZStack {
             LinearGradient(stops: [.init(color: .black, location: 0.24),
@@ -206,15 +209,15 @@ struct ToolEditor: View {
         }
         .frame(width: geo.size.width, height: geo.size.height)
         .contentShape(Rectangle())
-        // The fingers can straddle the moving model, the dark surround and the controls.
-        // Recognise this pinch across the presentation, not in the narrow Metal strip.
+        // One finger of a pinch may start on a control. Recognise distance
+        // across the entire presentation, including the safe-area margins.
         .simultaneousGesture(MagnifyGesture()
-            .updating($pinch) { move, zoom, _ in zoom = move.magnification }
+            .updating($pinch) { move, scale, _ in scale = move.magnification }
             .onEnded { move in
-                guard started && !pulling && !leaving && !reading && !saving else { return }
-                let zoom = max(lower, camera.zoom) * move.magnification
-                camera.zoom = zoom <= lower ? 0 : min(2, zoom)
+                guard canInspect, !pulling else { return }
+                orbit.camera.zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * move.magnification))
             })
+        .onChanged(of: pinch != 1) { if $0 { orbit.stop() } }
     }
 
     private func stage(_ model: ToolModel, _ cameraNow: ToolModel.Camera, lower: CGFloat) -> some View {
@@ -226,32 +229,39 @@ struct ToolEditor: View {
             let amount = reduceMotion ? 1 : progress
             let pose = ToolModel.Pose(finish: finish, photo: texture, camera: cameraNow,
                                       source: source, progress: amount)
-            ToolViewport(model: model, pose: pose, revision: revision, onReady: begin)
-                .frame(width: min(geo.size.width, ceil(height * (kind.isSeal ? 0.94 : 0.27))), height: height)
+            ToolViewport(model: model, pose: pose, size: geo.size, revision: revision, onReady: begin)
+                .frame(width: geo.size.width, height: height)
                 .offset(x: (origin.midX - region.midX) * (1 - amount))
                 .opacity(reduceMotion ? progress : 1)
-                .frame(maxWidth: .infinity)
                 .overlay {
-                    TurnSurface { delta in
-                        guard pinch == 1, !pulling, !leaving, started, !reading, !saving else { return }
-                        camera.yaw = (camera.yaw + delta.x / 84).remainder(dividingBy: 2 * .pi)
-                        camera.pitch = min(.pi / 2, max(-.pi / 2, camera.pitch + delta.y / 125))
+                    TurnSurface(began: orbit.stop) { delta, twist in
+                        guard canInspect, !pulling, pinch == 1 || twist != 0 else { return }
+                        orbit.camera.turn(dx: delta.x, dy: delta.y, twist: twist)
                     }
                 }
                 .onTapGesture(count: 2) { changeView(lower) }
                 .accessibilityElement()
                 .accessibilityLabel(Text(kind.title))
                 .accessibilityValue(Text(verbatim: "\(Int((cameraNow.zoom * 100).rounded()))%"))
-                .accessibilityAdjustableAction { way in camera.yaw += way == .increment ? .pi / 8 : -.pi / 8 }
-                .accessibilityAction(named: kind.isSeal ? "印钮" : "查看笔尖") { camera.pitch = .pi / 2 }
-                .accessibilityAction(named: kind.isSeal ? "印面" : "查看笔尾") { camera.pitch = -.pi / 2 }
+                .accessibilityAdjustableAction { way in
+                    orbit.stop()
+                    orbit.camera.turn(dx: way == .increment ? 12.5 * .pi : -12.5 * .pi, dy: 0)
+                }
+                .accessibilityAction(named: kind.isSeal ? "印钮" : "查看笔尖") {
+                    aim(.init(zoom: cameraNow.zoom, pitch: .pi / 2, yaw: 0))
+                }
+                .accessibilityAction(named: kind.isSeal ? "印面" : "查看笔尾") {
+                    aim(.init(zoom: cameraNow.zoom, pitch: -.pi / 2, yaw: 0))
+                }
         }
     }
 
+    private func aim(_ target: ToolModel.Camera) {
+        orbit.move(to: target, animated: !reduceMotion)
+    }
+
     private func changeView(_ lower: CGFloat) {
-        withAnimation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0)) {
-            camera = camera.zoom <= lower ? home : .init(zoom: 0, pitch: 0, yaw: kind.isSeal ? 0.56 : 0)
-        }
+        aim(orbit.camera.zoom <= lower ? home : .init(zoom: lower, pitch: 0, yaw: kind.isSeal ? 0.56 : 0))
     }
 
     private func glyph(_ icon: Icon) -> some View {
@@ -273,7 +283,7 @@ struct ToolEditor: View {
                 Button("从相册选择") { pickingPhoto = true }
                 Button("从文件选择") { pickingFile = true }
                 if photo != nil {
-                    Button("放回正中") { finish.zoom = 1; finish.shift = 0 }
+                    Button("放回正中") { finish.shift = 0 }
                     Button("移除贴图", role: .destructive) {
                         changeFinish {
                             photo = nil
@@ -289,7 +299,7 @@ struct ToolEditor: View {
     }
 
     private enum Section: String, CaseIterable {
-        case material = "材质", photo = "贴图", view = "视角"
+        case material = "材质", photo = "贴图"
     }
 
     private var tint: Color {
@@ -317,50 +327,53 @@ struct ToolEditor: View {
                     }
                 case .photo:
                     photoTools
-                case .view:
-                    HStack(spacing: 8) {
-                        Button { changeView(lower) } label: {
-                            Text(verbatim: "\(Int((zoom * 100).rounded()))%")
-                                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                                .contentTransition(.numericText(value: zoom * 100))
-                                .frame(width: 56, height: 44).contentShape(Capsule())
-                        }.accessibilityLabel(zoom <= lower ? "查看细节" : "查看全貌")
-                        PanelSlider(title: nil, value: Binding(get: { zoom }, set: { camera.zoom = $0 <= lower ? 0 : $0 }),
-                                    range: lower...2, reading: "\(Int((zoom * 100).rounded()))%", named: "视角")
-                            .frame(maxWidth: 144, minHeight: 44)
-                        Button { withAnimation(reduceMotion ? nil : .spring(duration: 0.32)) { camera = home } } label: {
-                            glyph(.restore)
-                        }.accessibilityLabel("放回正中")
-                    }
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(control, in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 0.5))
 
-            HStack(spacing: 0) {
-                ForEach(Section.allCases, id: \.self) { tab in
-                    let chosen = section == tab
-                    Button {
-                        withAnimation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0)) { section = tab }
-                    } label: {
-                        Text(localized(tab.rawValue)).font(.system(size: 14, weight: chosen ? .semibold : .regular))
-                            .foregroundStyle(.white.opacity(chosen ? 1 : 0.68))
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background {
-                                if chosen {
-                                    Capsule().fill(.white.opacity(0.15))
-                                        .matchedGeometryEffect(id: "selected", in: tabs)
+            HStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    ForEach(Section.allCases, id: \.self) { tab in
+                        let chosen = section == tab
+                        Button {
+                            withAnimation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0)) { section = tab }
+                        } label: {
+                            Text(localized(tab.rawValue)).font(.system(size: 14, weight: chosen ? .semibold : .regular))
+                                .foregroundStyle(.white.opacity(chosen ? 1 : 0.68))
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background {
+                                    if chosen {
+                                        Capsule().fill(.white.opacity(0.15))
+                                            .matchedGeometryEffect(id: "selected", in: tabs)
+                                    }
                                 }
-                            }
-                            .contentShape(Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
                     }
-                    .accessibilityAddTraits(chosen ? .isSelected : [])
                 }
+                .padding(4).background(control, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 0.5))
+                HStack(spacing: 0) {
+                    Button { changeView(lower) } label: {
+                        Text(verbatim: "\(Int((zoom * 100).rounded()))%")
+                            .font(.system(size: 14, weight: .medium).monospacedDigit())
+                            .frame(width: 56, height: 44).contentShape(Capsule())
+                    }
+                    .accessibilityLabel(zoom <= lower ? "查看细节" : "查看全貌")
+                    .accessibilityValue(Text(verbatim: "\(Int((zoom * 100).rounded()))%"))
+                    .accessibilityIdentifier("studio.fit")
+                    Rectangle().fill(.white.opacity(0.15)).frame(width: 1, height: 16)
+                    Button { aim(home) } label: { glyph(.restore) }
+                        .accessibilityLabel("重置视角")
+                        .accessibilityIdentifier("studio.reset")
+                }
+                .padding(4).background(control, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 0.5))
             }
-            .padding(4).background(control, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 0.5))
         }
         .frame(maxWidth: 312)
         .padding(.horizontal, 12)
@@ -377,16 +390,11 @@ struct ToolEditor: View {
                 }
             } else {
                 picker
-                Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { placing.toggle() } } label: {
-                    HStack(spacing: 4) {
-                        Text(placing ? "位置" : "大小")
-                        IconView(.swap, size: 16)
-                    }.frame(minWidth: 56, minHeight: 44)
+                HStack(spacing: 16) {
+                    PatternSlider(axis: .size, value: $finish.zoom)
+                    PatternSlider(axis: .position, value: $finish.shift)
                 }
-                PanelSlider(title: nil, value: placing ? $finish.shift : $finish.zoom,
-                            range: placing ? -1...1 : ToolFinish.zoomRange,
-                            named: placing ? "贴图位置" : "贴图大小", origin: placing ? 0 : nil)
-                    .id(placing).frame(maxWidth: 156, minHeight: 44).padding(.trailing, 12)
+                .padding(.leading, 4).padding(.trailing, 12)
             }
         }
         .font(.system(size: 14, weight: .medium)).lineLimit(1).minimumScaleFactor(0.75)
@@ -456,7 +464,6 @@ struct ToolEditor: View {
                 try Task.checkCancellation()
                 changeFinish {
                     finish = ToolFinish(material: finish.material)
-                    placing = false
                     replacedPhoto = true
                     photo = image
                     photoTint = ToolFinish.tint(image)
@@ -484,29 +491,4 @@ struct ToolEditor: View {
             }
         }
     }
-}
-
-/// SwiftUI drag translations include the first finger of a pinch. Reserve a
-/// single contact for orbiting so the camera never spins while zooming.
-private struct TurnSurface: UIViewRepresentable {
-    let turn: (CGPoint) -> Void
-
-    final class Surface: UIView {
-        var turn: ((CGPoint) -> Void)?
-        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            // A second contact can start over the control bar. Count the event's
-            // contacts, not just the subset whose hit target is this surface.
-            guard event?.allTouches?.count == 1, let touch = touches.first else { return }
-            let at = touch.location(in: self), prev = touch.previousLocation(in: self)
-            turn?(CGPoint(x: at.x - prev.x, y: at.y - prev.y))
-        }
-    }
-
-    func makeUIView(context: Context) -> Surface {
-        let surface = Surface()
-        surface.isMultipleTouchEnabled = true
-        return surface
-    }
-
-    func updateUIView(_ view: Surface, context: Context) { view.turn = turn }
 }

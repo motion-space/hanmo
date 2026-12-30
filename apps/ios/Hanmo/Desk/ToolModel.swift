@@ -1,5 +1,6 @@
 import MetalKit
 import SwiftUI
+import simd
 
 /// An immutable set of GPU inputs for one tool. Only the editor holds one.
 final class ToolModel {
@@ -108,16 +109,6 @@ final class ToolModel {
         ])
     }
 
-    /// 100% frames the tuft and socket. At the lower stop the camera centres
-    /// on the whole brush. The limiting view is broadside, including both rims.
-    struct Camera: Equatable {
-        var zoom: CGFloat = 1
-        var pitch: CGFloat = 0.52
-        var usable: CGFloat = 0.70
-        var center: CGFloat = 0.5
-        var yaw: CGFloat = -0.18
-    }
-
     private func framing(_ usable: CGFloat) -> CGFloat { min(1, usable / 0.78) }
 
     func minimum(_ usable: CGFloat) -> CGFloat {
@@ -142,7 +133,14 @@ final class ToolModel {
     }
 
     struct Projection {
-        var center, scale, pivot, perspective, pitch, yaw: CGFloat
+        var center, scale, pivot, perspective: CGFloat
+        var rotation: simd_quatd
+
+        // Camera X points down the screen, Y to the right, and Z towards the viewer.
+        var roll: CGFloat {
+            let axis = rotation.act(SIMD3(1, 0, 0))
+            return -atan2(axis.y, axis.x)
+        }
     }
 
     /// Project both endpoints with the same camera that generated the saved still.
@@ -152,27 +150,30 @@ final class ToolModel {
             let lower = minimum(c.usable)
             let zoom = max(lower, min(2, c.zoom))
             let close = min(1, (zoom - lower) / (1 - lower))
-            let scale = framing(c.usable) * zoom
+            // At the wide stop, fit a sideways tool between the left and right
+            // edges as well. Release this correction when inspecting a detail.
+            let sideways = abs(c.rotation.act(SIMD3(1, 0, 0)).y)
+            let span = shape == nil ? hypot(sideways, 0.52) : min(1, sideways + 0.12)
+            let fit = min(1, c.availableWidth / max(0.01, c.usable * span))
+            let scale = framing(c.usable) * zoom * (fit + (1 - fit) * close)
             guard let m = shape else {
                 return Projection(center: c.center, scale: 0.255 * scale, pivot: 0, perspective: 0,
-                                  pitch: c.pitch, yaw: c.yaw)
+                                  rotation: c.rotation)
             }
             let middle = CGFloat(m.length + m.tip) * 0.5
             return Projection(center: c.center, scale: scale * 0.315 / CGFloat(m.lip - m.tip),
                               pivot: middle + (CGFloat(m.lip) - middle) * close,
-                              perspective: close * 0.72 / CGFloat(m.length), pitch: c.pitch, yaw: c.yaw)
+                              perspective: close * 0.72 / CGFloat(m.length), rotation: c.rotation)
         }
         let end = optics(camera)
         guard let source, progress < 1 else { return end }
         let start = optics(shelfCamera)
         let p = max(0, progress)
         let a = (1 - p) * source.height * start.scale, b = p * end.scale
-        let angle = end.yaw - start.yaw
         return Projection(center: source.center * (1 - p) + end.center * p, scale: a + b,
                           pivot: (a * start.pivot + b * end.pivot) / max(1e-9, a + b),
                           perspective: end.perspective * p,
-                          pitch: start.pitch + (end.pitch - start.pitch) * p,
-                          yaw: start.yaw + atan2(sin(angle), cos(angle)) * p)
+                          rotation: simd_slerp(start.rotation, end.rotation, p))
     }
 
 
@@ -182,10 +183,12 @@ final class ToolModel {
         var camera = Camera()
         var source: Source?
         var progress: CGFloat = 1
+        /// Height of the viewport in units of the rotating render target.
+        var stripScale: CGFloat?
     }
 
     private struct Uniforms {
-        var frame, turn, pitch, pattern, surface, previousPattern: SIMD4<Float>
+        var frame, rotation, turn, optics, pattern, surface, previousPattern: SIMD4<Float>
     }
 
     enum Output: Int { case editor, tray, skin }
@@ -204,15 +207,16 @@ final class ToolModel {
                          p.photo == nil ? 0 : 1)
         }
         let lens = projection(camera, from: pose.source, progress: pose.progress)
-        let pixels: Float = output == .tray ? 6 : Float(target.height) * Float(lens.scale)
+        let pixels: Float = output == .tray ? 6 : Float(target.height) * Float(lens.scale * (pose.stripScale ?? 1))
         let frame = SIMD4(2 * pixels / Float(target.width), 2 * pixels / Float(target.height),
-                          Float(1 - 2 * lens.center), Float(output.rawValue))
-        let a = output == .editor ? Float(lens.yaw) : 0
-        let tilt = output == .editor ? Float(lens.pitch) : 0
+                          pose.stripScale == nil ? Float(1 - 2 * lens.center) : 0, Float(output.rawValue))
+        let roll = pose.stripScale == nil ? 0 : Float(lens.roll)
+        let rotation = output == .editor ? SIMD4<Float>(lens.rotation.vector) : SIMD4<Float>(0, 0, 0, 1)
         let shaft = shape?.shaft ?? 0, radius = shape?.radius ?? 1
-        var uniforms = Uniforms(frame: frame, turn: SIMD4(cos(a), sin(a), shaft, 1 / (2 * .pi * radius)),
-                                pitch: SIMD4(cos(tilt), sin(tilt), output == .editor ? Float(lens.pivot) : 0,
-                                             output == .editor ? Float(lens.perspective) : 0),
+        var uniforms = Uniforms(frame: frame, rotation: rotation,
+                                turn: SIMD4(cos(roll), sin(roll), shaft, 1 / (2 * .pi * radius)),
+                                optics: SIMD4(output == .editor ? Float(lens.pivot) : 0,
+                                              output == .editor ? Float(lens.perspective) : 0, 0, 0),
                                 pattern: pattern(pose),
                                 surface: SIMD4(pose.finish.material.shaderID, faceWidth,
                                                previous?.finish.material.shaderID ?? 0, previous == nil ? 1 : Float(blend)),
@@ -288,6 +292,7 @@ final class ToolModel {
         var p = pose
         p.camera = shelfCamera
         p.source = nil
+        p.stripScale = nil
         return try picture(p, width: kind.isSeal ? 432 : 192, height: kind.isSeal ? 768 : 1024)
     }
 
@@ -314,29 +319,39 @@ final class ToolModel {
 struct ToolViewport: View, Animatable {
     let model: ToolModel
     var pose: ToolModel.Pose
-
+    let size: CGSize
     let revision: Int
     let onReady: () -> Void
     private(set) var blend: CGFloat = 1
 
-    typealias Pair = AnimatablePair<CGFloat, CGFloat>
-    var animatableData: AnimatablePair<AnimatablePair<Pair, Pair>, CGFloat> {
-        get {
-            let lens = Pair(pose.camera.zoom, pose.progress)
-            let turn = Pair(pose.camera.pitch, pose.camera.yaw)
-            return .init(.init(lens, turn), CGFloat(revision) - 1 + blend)
-        }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { .init(pose.progress, CGFloat(revision) - 1 + blend) }
         set {
-            pose.camera.zoom = newValue.first.first.first
-            pose.progress = newValue.first.first.second
-            pose.camera.pitch = newValue.first.second.first
-            pose.camera.yaw = newValue.first.second.second
+            pose.progress = newValue.first
             blend = min(1, max(0, newValue.second - CGFloat(revision) + 1))
         }
     }
 
     var body: some View {
-        MetalToolView(model: model, pose: pose, revision: revision, blend: blend, onReady: onReady)
+        // Keep one depth buffer through a full turn. Project into a narrow
+        // strip aligned with the shaft, then place it around the optical pivot.
+        if model.kind.isSeal {
+            MetalToolView(model: model, pose: pose, revision: revision, blend: blend, onReady: onReady)
+        } else {
+            let lens = model.projection(pose.camera, from: pose.source, progress: pose.progress)
+            let length = ceil(hypot(size.width, size.height * (1 + abs(2 * pose.camera.center - 1))))
+            let live = strip(length: length)
+            MetalToolView(model: model, pose: live, revision: revision, blend: blend, onReady: onReady)
+                .frame(width: ceil(size.height * 0.27), height: length)
+                .rotationEffect(.radians(lens.roll))
+                .offset(y: (lens.center - 0.5) * size.height)
+        }
+    }
+
+    private func strip(length: CGFloat) -> ToolModel.Pose {
+        var active = pose
+        active.stripScale = size.height / max(1, length)
+        return active
     }
 }
 
@@ -384,7 +399,7 @@ private struct MetalToolView: UIViewRepresentable {
 
     func updateUIView(_ view: Viewport, context: Context) {
         if view.model === model, let old = view.pose, old.finish == pose.finish,
-           old.camera == pose.camera, old.source == pose.source, old.progress == pose.progress,
+           old.camera == pose.camera, old.source == pose.source, old.progress == pose.progress, old.stripScale == pose.stripScale,
            old.photo === pose.photo, view.revision == revision, view.blend == blend { return }
         // Blend only surface changes, in the same draw as the moving mesh.
         // Continuous slider edits never allocate a second material or lag the finger.

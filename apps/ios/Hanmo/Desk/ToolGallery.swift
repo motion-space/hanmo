@@ -95,6 +95,8 @@ struct ToolGallery: View {
                     lifted = false
                     selection = nil
                 })
+                .accessibilityElement(children: .contain)
+                .accessibilityAddTraits(.isModal)
                 .transition(.identity)
             }
         }

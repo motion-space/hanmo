@@ -1,21 +1,20 @@
 import { BRUSHES, type BrushKind } from '@hanmo/core';
 import type { PEvent, UI } from '../gfx/ui';
-import { alpha, SANS, SERIF, slider, type C, type Look } from '../gfx/widgets';
+import { alpha, SANS, SERIF, type C } from '../gfx/widgets';
 import { host } from '../host';
 import { clearArea } from '../insets';
 import { pickImage } from './panels';
 import { reducedMotion } from './paperSwap';
 import { type Finish, brushPicture, materials, loadFinish, normalizePhoto, original, saveFinish } from './brushFinish';
+import { camera, slerp, stripAngle, toward, turn, upright, type View } from './brushOrbit';
 import { BrushModel } from './brushModel';
 import { BrushShelf, shelfLayout } from './brushShelf';
 
 const dark: C = [0.055, 0.055, 0.055, 1];
 const light: C = [0.965, 0.965, 0.965, 1];
 const control: C = [0.145, 0.145, 0.145, 1];
-const look: Look = { ink: light, deskInk: light, deskShadow: false, night: true };
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const tabs = ['材质', '贴图', '视角'];
-const camera = () => ({ yaw: -0.18, pitch: 0.52, zoom: 1 });
+const tabs = ['材质', '贴图'];
 
 // A tiny, alpha-weighted colour sample when an image is chosen (or reopened).
 // Transparent margins must not darken the tint.
@@ -201,13 +200,12 @@ class BrushDetail {
   private photo: HTMLCanvasElement | null = null;
   private tint: number[] | null = null;
   private view = camera();
-  private destination?: ReturnType<typeof camera>;
+  private flight?: { start: View; end: View; began: number };
   private tab = 0;
   private reading = true;
   private dirty = false;
   private changed = -Infinity;
   private initial?: { finish: Finish; photo: HTMLCanvasElement | null };
-  private placing = false;
   private lastTap?: PEvent;
   ready = false;
   saving = false;
@@ -215,6 +213,7 @@ class BrushDetail {
   private message = '';
   private preview?: { tex: WebGLTexture; id: number; sig: string };
   private points = new Map<number, PEvent>();
+  private pair?: { dx: number; dy: number; view: View };
   private edge?: number;
   pull?: number;
   private releasePicker?: () => void;
@@ -288,7 +287,6 @@ class BrushDetail {
       if (this.closed) return;
       this.setPhoto(image);
       this.dirty = true;
-      this.placing = false;
       this.finish = { ...original(), material: this.finish.material };
     } catch {
       this.message = '这张图片读不出来，换一张试试。';
@@ -318,48 +316,51 @@ class BrushDetail {
     }
   }
 
-  // Inspection never changes the saved finish. A second finger always zooms the
-  // camera around its own centre; texture scale and offsets live in the photo tab.
+  // Anchor the pair once. Pointer events update one contact at a time, so
+  // incrementally clamping the distance would turn a twist into a zoom at a stop.
   private move(p: PEvent, lower: number) {
     const prev = this.points.get(p.e.pointerId);
     if (!prev) return;
     this.points.set(p.e.pointerId, p);
-    const other = [...this.points.values()].find((q) => q !== p);
-    if (other) {
-      this.lastTap = undefined;
-      const distance = (a: PEvent) => Math.hypot(a.x - other.x, a.y - other.y);
-      this.view.zoom = clamp(this.view.zoom * distance(p) / Math.max(1, distance(prev)), lower, 2);
+    if (this.points.size === 2) {
+      const [a, b] = this.points.values();
+      const bx = b.x - a.x, by = b.y - a.y;
+      if (!this.pair) {
+        if (Math.hypot(bx, by) >= 8) this.pair = { dx: bx, dy: by, view: this.view };
+        return;
+      }
+      const { dx: ax, dy: ay, view } = this.pair;
+      const from = Math.hypot(ax, ay), to = Math.hypot(bx, by);
+      if (to < 8) { this.pair = undefined; return; }
+      this.view = { zoom: clamp(view.zoom * to / from, lower, 2),
+        rotation: turn(view.rotation, 0, 0, Math.atan2(ax * by - ay * bx, ax * bx + ay * by)) };
     } else {
-      const yaw = this.view.yaw + (p.x - prev.x) / 84;
-      this.view.yaw = Math.atan2(Math.sin(yaw), Math.cos(yaw));
-      this.view.pitch = clamp(this.view.pitch + (p.y - prev.y) / 125, -Math.PI / 2, Math.PI / 2);
+      this.view.rotation = turn(this.view.rotation, p.x - prev.x, p.y - prev.y);
     }
   }
 
   private changeView(lower: number) {
-    this.aim((this.destination ?? this.view).zoom <= lower ? camera() : { yaw: 0, pitch: 0, zoom: lower });
+    this.aim((this.flight?.end ?? this.view).zoom <= lower ? camera() : { rotation: upright, zoom: lower });
   }
 
-  private aim(goal: ReturnType<typeof camera>) {
-    if (reducedMotion()) { this.view = goal; return; }
-    this.destination = goal;
-    for (const axis of ['zoom', 'pitch', 'yaw'] as const) {
-      this.ui.settle('handle.camera.' + axis, this.view[axis]);
+  private aim(goal: View) {
+    const target = this.flight?.end ?? this.view;
+    if (goal.zoom === target.zoom && goal.rotation.every((n, i) => n === target.rotation[i])) return;
+    if (reducedMotion()) {
+      this.flight = undefined;
+      this.view = goal;
+    } else {
+      this.flight = { start: this.view, end: goal, began: performance.now() / 1000 };
     }
   }
 
   private stepCamera() {
-    const goal = this.destination;
-    if (!goal) return;
-    let moving = false;
-    for (const axis of ['zoom', 'pitch', 'yaw'] as const) {
-      const key = 'handle.camera.' + axis;
-      const target = goal[axis];
-      const now = this.ui.spring(key, target, {initial: this.view[axis], stiffness: 490, damping: 43});
-      this.view[axis] = now;
-      if (now !== target) moving = true;
-    }
-    if (!moving) this.destination = undefined;
+    if (!this.flight) return;
+    const { start, end, began } = this.flight;
+    const fraction = (this.ui.t - began) / 0.42;
+    this.view = toward(start, end, fraction);
+    if (fraction >= 1) this.flight = undefined;
+    else this.ui.wantsFrame = true;
   }
 
   build(open: number, x: number, bottom: number, h: number, returning: boolean) {
@@ -378,17 +379,22 @@ class BrushDetail {
     if (this.model && open > 0 && W > 0 && H > 0) {
       if (!returning) this.stepCamera();
       this.view.zoom = clamp(this.view.zoom, lower, 2);
-      const width = Math.min(W, Math.ceil(H * 0.27));
-      const pixels = Math.max(1, Math.round(width * ui.gfx.dpr)), lines = Math.max(1, Math.round(H * ui.gfx.dpr));
+      // Roll the narrow surface around the optical centre. A single target
+      // covers the screen diagonal during a turn, even in landscape.
+      const center = area.y + area.h / 2 - 38;
+      const width = Math.ceil(H * 0.27);
+      const length = Math.ceil(Math.hypot(W, 2 * Math.max(center, H - center)));
+      const pixels = Math.max(1, Math.round(width * ui.gfx.dpr)), lines = Math.max(1, Math.round(length * ui.gfx.dpr));
+      const rotation = slerp(upright, this.view.rotation, open);
       const pose = {
-        ...this.view, usable, shelf: { height: h / H, progress: open },
-        center: ((bottom - h / 2) * (1 - open) + (area.y + area.h / 2 - 38) * open) / H,
+        rotation, zoom: this.view.zoom, roll: stripAngle(rotation), stripScale: H / length, usable,
+        availableWidth: Math.max(0.01, (area.w - 32) / H), shelf: { height: h / H, progress: open },
       };
       const f = this.finish;
       const t = reducedMotion() ? 1 : clamp((ui.t - this.changed) / 0.19, 0, 1);
       const blend = t * t * (3 - 2 * t);
       if (blend < 1) ui.wantsFrame = true;
-      const sig = [pixels, lines, blend, usable, pose.center, open, h, this.view.zoom, this.view.yaw, this.view.pitch, f.zoom, f.shift, f.material].join('|');
+      const sig = [pixels, lines, blend, usable, pose.availableWidth, pose.stripScale, open, h, this.view.zoom, ...rotation, f.zoom, f.shift, f.material].join('|');
       if (this.preview?.sig !== sig) {
         try {
           const tex = this.model.draw(f, pose, pixels, lines, blend);
@@ -402,10 +408,11 @@ class BrushDetail {
           return;
         }
       }
-      const rect = { x: x + (cx - x) * open - width / 2, y: 0, w: width, h: H };
-      ui.op({ kind: 'texture', key: 'handle.mesh', rect, tex: this.preview.tex, texID: this.preview.id, style: {} });
+      const y = (bottom - h / 2) * (1 - open) + center * open;
+      const rect = { x: x + (cx - x) * open - width / 2, y: y - length / 2, w: width, h: length };
+      ui.op({ kind: 'texture', key: 'handle.mesh', rect, tex: this.preview.tex, texID: this.preview.id, style: { rotate: pose.roll } });
       const end = (p: PEvent, cancelled = false) => {
-        this.points.delete(p.e.pointerId);
+        if (this.points.delete(p.e.pointerId)) this.pair = undefined;
         if (p.e.pointerId !== this.edge) return;
         const goBack = !cancelled && (this.pull ?? 1) < 0.55;
         this.edge = undefined;
@@ -415,14 +422,19 @@ class BrushDetail {
       if (!busy && !returning) ui.region({
         id: 'handle.rotate', x: 0, y: 0, w: W, h: H, cursor: this.points.size ? 'grabbing' : 'grab',
         onDown: (p) => {
-          this.destination = undefined;
+          this.flight = undefined;
           if (this.points.size || this.edge !== undefined) {
             this.edge = undefined;
             this.pull = undefined;
           } else if (!reducedMotion() && p.e.pointerType === 'touch' && p.x < 24) {
             this.edge = p.e.pointerId;
           }
-          if (this.points.size < 2) this.points.set(p.e.pointerId, p);
+          if (this.points.size >= 2) return;
+          this.points.set(p.e.pointerId, p);
+          if (this.points.size === 2) {
+            this.lastTap = undefined;
+            this.move(p, lower);
+          }
         },
         onMove: (p) => {
           if (this.edge === p.e.pointerId) {
@@ -438,7 +450,7 @@ class BrushDetail {
             this.lastTap = undefined;
           } else this.lastTap = p;
         },
-        onWheel: (e) => { this.destination = undefined; this.view.zoom = clamp(this.view.zoom * Math.exp(-e.deltaY * 0.002), lower, 2); },
+        onWheel: (e) => { this.flight = undefined; this.view.zoom = clamp(this.view.zoom * Math.exp(-e.deltaY * 0.002), lower, 2); },
       });
     }
     // The model never fades. The controls have their own shorter entrance.
@@ -462,8 +474,14 @@ class BrushDetail {
   private tools(cx: number, cy: number, width: number, lower: number) {
     const ui = this.ui, row = cy - 60, x = cx - width / 2;
     ui.region({ id: 'handle.controls', x, y: row - 26, w: width, h: 108, onWheel: () => true });
-    ui.rect('handle.tabs', { x, y: cy - 26, w: width, h: 52 }, 26, { fill: control });
-    const step = (width - 8) / tabs.length;
+    const tabWidth = width - 117;
+    ui.rect('handle.tabs', { x, y: cy - 26, w: tabWidth, h: 52 }, 26, { fill: control });
+    const step = (tabWidth - 8) / tabs.length;
+    const buttons = x + tabWidth + 8;
+    ui.rect('handle.camera', { x: buttons, y: cy - 26, w: 109, h: 52 }, 26, { fill: control });
+    action(ui, 'whole', buttons + 32, cy, Math.round(this.view.zoom * 100) + '%', () => this.changeView(lower), 56);
+    ui.rect('handle.divider', { x: buttons + 60, y: cy - 8, w: 1, h: 16 }, 0, { fill: alpha(light, 0.15) });
+    action(ui, 'reset', buttons + 83, cy, 'restore', () => this.aim(camera()));
     const at = reducedMotion() ? this.tab : ui.spring('handle.active', this.tab, { stiffness: 640, damping: 46 });
     ui.rect('handle.focus', { x: x + 4 + at * step, y: cy - 22, w: step, h: 44 }, 22, { fill: alpha(light, 0.16) });
     tabs.forEach((name, i) => {
@@ -486,7 +504,7 @@ class BrushDetail {
           if (material !== f.material) { this.changeFinish(); this.dirty = true; f.material = material; this.message = ''; }
         } });
       });
-    } else if (this.tab === 1) {
+    } else {
       const pick = () => {
         this.points.clear();
         this.releasePicker = pickImage((file) => void this.replace(file));
@@ -502,22 +520,59 @@ class BrushDetail {
         this.finish = { ...original(), material: f.material };
         this.message = '';
       });
-      const placing = this.placing;
-      action(ui, 'offset', x + 73, row, placing ? '位置' : '大小', () => { this.placing = !placing; }, 56);
-      // Give each control its own capture. A second finger can switch modes
-      // while the first is still dragging, or before the next display frame.
-      slider(ui, placing ? 'handle.shift' : 'handle.size', { x: x + 106, y: row - 14, w: width - 156, left: '', right: '', look,
-        min: placing ? -1 : 0.5, max: placing ? 1 : 4, value: placing ? f.shift : f.zoom,
-        onChange: (v) => {
-          if (placing !== this.placing) return;
-          if (placing) f.shift = v; else f.zoom = v;
-          this.dirty = true;
-        } });
-    } else {
-      action(ui, 'whole', x + 36, row, Math.round(this.view.zoom * 100) + '%', () => this.changeView(lower), 56);
-      slider(ui, 'handle.zoom', { x: x + 70, y: row - 14, w: width - 132, left: '', right: '', look,
-        min: lower, max: 2, value: this.view.zoom, onChange: (v) => { this.destination = undefined; this.view.zoom = v; } });
-      action(ui, 'reset', x + width - 30, row, 'restore', () => this.aim(camera()));
+      const field = (width - 112) / 2;
+      this.pattern('zoom', x + 48, row, field);
+      this.pattern('shift', x + 64 + field, row, field);
     }
+  }
+
+  private pattern(axis: 'zoom' | 'shift', x: number, cy: number, w: number) {
+    const ui = this.ui, size = axis === 'zoom', key = size ? 'handle.size' : 'handle.shift';
+    const neutral = size ? 1 : 0, run = Math.max(1, w - 16), left = x + 8;
+    const fraction = (v: number) => size ? (Math.log2(v) + 1) / 3 : (v + 1) / 2;
+    const home = fraction(neutral), value = this.finish[axis];
+    const knob = left + run * fraction(value), origin = size ? left : left + run / 2;
+    const active = !!ui.pressing(key);
+    const percent = Math.round(value * 100);
+    ui.text(key + '.label', size ? '大小' : '位置', SANS(12, 500), x, cy - 19, light);
+    ui.text(key + '.value', (!size && percent > 0 ? '+' : '') + percent + '%', SANS(12, 500), x + w, cy - 19,
+      alpha(light, active ? 1 : 0.75), { align: 'right' });
+    ui.rect(key + '.rail', { x: left, y: cy + 8, w: run, h: 4 }, 2, { fill: alpha(light, 0.20) });
+    ui.rect(key + '.level', { x: Math.min(knob, origin), y: cy + 8, w: Math.abs(knob - origin), h: 4 }, 2, { fill: alpha(light, 0.72) });
+    ui.rect(key + '.neutral', { x: left + run * home - 1, y: cy + 6, w: 2, h: 8 }, 1, { fill: alpha(light, 0.65) });
+    const r = reducedMotion() ? 7 : ui.spring(key + '.r', active ? 8.5 : 7, { stiffness: 980, damping: 56 });
+    ui.rect(key + '.thumb', { x: knob - r, y: cy + 10 - r, w: 2 * r, h: 2 * r }, r, { fill: light });
+
+    const grip = ui.state(key + '.grip', () => ({ pointer: -1, base: 0, last: null as PEvent | null }));
+    const set = (v: number) => {
+      if (this.finish[axis] === v) return;
+      this.finish[axis] = v;
+      this.dirty = true;
+    };
+    const adjust = (p: PEvent) => {
+      if (grip.pointer !== p.e.pointerId) return;
+      const part = clamp(grip.base + (p.x - p.startX) / run, 0, 1);
+      const snap = Math.abs(part - home) * run <= 3;
+      if (snap && this.finish[axis] !== neutral && p.e.pointerType === 'touch') host.haptic();
+      set(snap ? neutral : size ? 2 ** (3 * part - 1) : 2 * part - 1);
+    };
+    ui.region({
+      id: key, x, y: cy - 22, w, h: 44, cursor: 'ew-resize',
+      onDown: (p) => {
+        if (ui.pressing(key)) return;
+        grip.pointer = p.e.pointerId;
+        const relative = p.y < cy || Math.abs(p.x - knob) <= 12;
+        grip.base = relative ? fraction(value) : (p.x - left) / run;
+        if (!relative) adjust(p);
+      },
+      onMove: adjust,
+      onClick: (p) => {
+        const last = grip.last;
+        if (last && p.e.timeStamp - last.e.timeStamp <= 300 && Math.hypot(p.x - last.x, p.y - last.y) < 18) {
+          set(neutral);
+          grip.last = null;
+        } else grip.last = p;
+      },
+    });
   }
 }
