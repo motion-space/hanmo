@@ -1,6 +1,7 @@
 // Puts the 小红书 小工具 package together: apps/web/dist-xhs/ and build/xhs/hanmo-xhs.zip.
 //   index.html            apps/web/index.xhs.html
 //   app.js, style.css     the app (apps/web/vite.xhs.config.ts)
+//   BrushModels/          brush pictures and one mesh script per brush, read on demand
 //   decor/*.png           the printed decoration, as the web version has it
 //   samples/manifest.js   which sample works there are, and their metadata
 //   samples/<slug>.js     one sample's recording and thumbnail, loaded when it is asked for
@@ -31,6 +32,17 @@ const pieces = (file) => {
   for (let at = 0; at < bytes.length; at += PIECE) list.push(bytes.subarray(at, at + PIECE).toString('base64'));
   return list;
 };
+
+const models = join(root, 'design/desk-tools/BrushModels');
+const brushes = join(out, 'BrushModels');
+mkdirSync(brushes, { recursive: true });
+for (const name of readdirSync(models)) {
+  if (/seal|square|tall/.test(name)) continue;
+  const file = join(models, name);
+  if (name.endsWith('.brush')) {
+    writeFileSync(join(brushes, name + '.js'), `document.currentScript.parts=${JSON.stringify(pieces(file))};\n`);
+  } else if (/\.(png|jpg)$/.test(name)) cpSync(file, join(brushes, name));
+}
 
 const samples = join(web, 'public/samples');
 const index = JSON.parse(readFileSync(join(samples, 'index.json'), 'utf8'));

@@ -662,6 +662,23 @@ export const host: Host = {
       return found === undefined ? Promise.reject(new Error(`${path} is not in the package`)) : Promise.resolve(JSON.parse(JSON.stringify(found)) as T);
     },
     async blob(path) {
+      // Like sample strokes, a mesh has to arrive as a script. Its bytes belong
+      // to that script only, even if the same brush was opened twice in a row.
+      if (path.startsWith('BrushModels/') && path.endsWith('.brush')) {
+        const script = document.createElement('script') as HTMLScriptElement & { parts?: string[] };
+        try {
+          await new Promise<void>((resolve, reject) => {
+            script.src = './' + path + '.js';
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error('Missing brush'));
+            document.head.appendChild(script);
+          });
+          if (!script.parts) throw new Error('Invalid brush');
+          return new Blob([fromBase64(script.parts) as BlobPart]);
+        } finally {
+          script.remove();
+        }
+      }
       const m = /^samples\/([^/]+)\/(strokes\.bin|thumb\.jpg)$/.exec(path);
       if (!m) throw new Error(`${path} is not in the package`);
       const f = await sampleFiles(m[1]);

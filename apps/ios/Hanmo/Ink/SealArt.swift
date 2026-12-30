@@ -199,6 +199,13 @@ extension SealArt {
         return built
     }
 
+    /// Reuse the same Blender triangles and texture in the editor and on the page.
+    static func studioMesh(tall: Bool) -> (vertices: Data, image: CGImage)? {
+        guard let t = template(named: tall ? "stone-model-tall" : "stone-model"),
+              let skin = t.skin.cgImage else { return nil }
+        return (t.places.data, skin)
+    }
+
     static func prewarm() {
         _ = side
         _ = template(named: "stone-model")
@@ -219,6 +226,7 @@ extension SealArt {
         stuff.diffuse.mipFilter = .linear
         stuff.shaderModifiers = [.surface: gilding]
         stuff.setValue(Float(0), forKey: "gilt")
+        stuff.setValue(Float(0.3), forKey: "pasteReach")
         shape.materials = [stuff]
         return shape
     }
@@ -228,11 +236,12 @@ extension SealArt {
     private static let gilding = """
     #pragma arguments
     float gilt;
+    float pasteReach;
     #pragma body
     if (gilt > 0.5) {
         float up = (scn_node.inverseModelViewTransform * float4(_surface.position, 1.0)).z;
         float3 c = pow(max(_surface.diffuse.rgb, 0.0), float3(1.0 / 2.2));
-        float red = smoothstep(0.0, 0.06, c.r - max(c.g, c.b)) * (1.0 - smoothstep(0.2, 0.3, up));
+        float red = smoothstep(0.0, 0.06, c.r - max(c.g, c.b)) * (1.0 - smoothstep(0.67 * pasteReach, pasteReach, up));
         float light = clamp((dot(c, float3(0.5, 0.3, 0.2)) - 0.176) / 0.49, 0.0, 1.0);
         float3 g = mix(float3(0.376, 0.227, 0.047), float3(0.651, 0.439, 0.125), clamp(light / 0.3, 0.0, 1.0));
         g = mix(g, float3(0.839, 0.647, 0.259), clamp((light - 0.3) / 0.25, 0.0, 1.0));
@@ -250,6 +259,7 @@ final class SealStoneView: SCNView {
     private let eye = SCNNode()
     private let lens = SCNCamera()
     private var shown: Bool?
+    private var skinShown: UIImage?
     /// The face as it now is, cut and with what paste is on it, on the foot of the stone.
     private let foot = SCNNode()
     private var footShown: UIImage?
@@ -304,10 +314,15 @@ final class SealStoneView: SCNView {
 
     /// Whether there is a stone of this shape to show.
     @discardableResult
-    func take(aspect: Double) -> Bool {
+    func take(aspect: Double, skin: UIImage? = nil) -> Bool {
         let tall = aspect < 0.75
-        if shown != tall {
+        if shown != tall || skin !== skinShown {
             stone.geometry = SealArt.model(aspect: aspect)
+            skinShown = skin
+            if let skin {
+                stone.geometry?.firstMaterial?.diffuse.contents = skin
+                stone.geometry?.firstMaterial?.setValue(Float(0.042), forKey: "pasteReach")
+            }
             shown = tall
             let plane = SCNPlane(width: tall ? 0.5 : 1, height: 1)
             let stuff = SCNMaterial()
@@ -386,13 +401,14 @@ final class SealStoneView: SCNView {
 /// it is before it sets out, so that nothing changes when it does.
 struct SealStoneFace: UIViewRepresentable {
     let face: UIImage
+    let skin: UIImage?
     let gold: Bool
     let corners: [CGPoint]
 
     func makeUIView(context: Context) -> SealStoneView { SealStoneView() }
 
     func updateUIView(_ view: SealStoneView, context: Context) {
-        view.take(aspect: Double(face.size.width / max(1, face.size.height)))
+        view.take(aspect: Double(face.size.width / max(1, face.size.height)), skin: skin)
         view.show(face: face, gold: gold)
         if view.resting != corners { view.resting = corners }
     }

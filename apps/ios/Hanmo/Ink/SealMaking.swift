@@ -58,6 +58,8 @@ final class SealShelf: ObservableObject {
         made = left
         try? FileManager.default.removeItem(at: Self.folder.appendingPathComponent("\(seal.id).png"))
         SealFaces.forget(seal)
+        ToolPictures.shared.publish(nil, for: .seal(seal))
+        Task { try? await ToolFinishStore.shared.remove(.seal(seal)) }
     }
 
     private func write(_ seals: [Seal]) throws {

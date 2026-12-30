@@ -35,17 +35,19 @@ struct TrayThings {
     var ink: UIImage?
     var water: UIImage?
     var brush: BrushKind
+    var seal: Seal
     /// What the brush in use carries, and its colour.
     var load: Double
     var color: Color
     var paper: PaperKind
 
     @MainActor
-    init(session: DeskSession, paper: PaperKind) {
+    init(session: DeskSession, paper: PaperKind, seal: Seal = Seal.builtIn[0]) {
         func dish(_ place: Dish.Place) -> Dish { Dish.find(UserDefaults.standard.string(forKey: place.key) ?? place.standard) }
         ink = InkstoneView.still(brush: session.brushState, dish: dish(.ink), pixels: 720)
         water = InkstoneView.still(brush: session.brushState, water: true, dish: dish(.water), pixels: 720)
         brush = session.brush
+        self.seal = seal
         load = session.meter.value
         let rgb = session.meter.inkRGB
         color = Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z))
@@ -204,7 +206,7 @@ struct ExportTray: View {
                 .offset(x: slide - out)
             let s = SealStone.metrics(scale: scale)
             let stone = s.thickness * 1.24 * (SealArt.side.map { $0.size.width / max($0.size.height, 1) } ?? 2.27)
-            SealStone(scale: scale)
+            SealStone(selected: things.seal, scale: scale)
                 .frame(width: stone, height: s.thickness + 8)
                 .shadow(color: .black.opacity(0.6), radius: 2.5, x: fall.width, y: fall.height)
                 .frame(height: max(30, s.thickness + 10))

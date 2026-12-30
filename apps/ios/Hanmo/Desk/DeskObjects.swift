@@ -770,6 +770,7 @@ struct DeskLabel: View {
 
 /// The head of a brush lying on its side, tip to the left; the handle runs off the right edge.
 struct BrushHead: View {
+    @ObservedObject private var finishes = ToolPictures.shared
     let kind: BrushKind
     /// Ink on the tuft: colour and how much the brush is carrying (0…1).
     var ink: Color = .black
@@ -786,7 +787,7 @@ struct BrushHead: View {
     }
 
     var body: some View {
-        Image(decorative: picture)
+        (finishes.previews[kind.id].map { Image(uiImage: $0.desk) } ?? Image(decorative: picture))
             .renderingMode(.original)
             .resizable()
             .interpolation(.high)
@@ -843,6 +844,8 @@ private struct LiveBrushHead: View {
 /// the maker's lines and a spray of plum cut into its side, a band of scrolls round its shoulder,
 /// and the bridge its cord runs through. The picture is rendered ahead of time.
 struct SealStone: View {
+    @ObservedObject private var finishes = ToolPictures.shared
+    var selected: Seal?
     var scale: CGFloat = 1
     /// What its face is inked with: the paste in the hand's dish, unless told.
     var paste: SealPaste?
@@ -856,9 +859,22 @@ struct SealStone: View {
             // The picture has a little room round the stone, for the tassel's spread.
             let height = Self.metrics(scale: scale).thickness * 1.24
             Color.clear.overlay(alignment: .leading) {
-                Image(uiImage: picture)
-                    .resizable()
-                    .interpolation(.high)
+                Group {
+                    if let selected, let side = finishes.previews[StudioItem.seal(selected).id]?.desk {
+                        // Only the paste at the foot comes from the stock side. The lion
+                        // and shoulders have different silhouettes on square and tall seals.
+                        Image(uiImage: side).resizable().interpolation(.high)
+                            .overlay(alignment: .leading) {
+                                Image(uiImage: picture).resizable().interpolation(.high)
+                                    .mask(alignment: .leading) {
+                                        Rectangle().frame(width: height * 0.062)
+                                    }
+                            }
+                    } else {
+                        Image(uiImage: picture).resizable().interpolation(.high)
+                    }
+                }
+                    .task(id: selected?.id) { if let selected { await finishes.load(.seal(selected)) } }
                     .frame(width: height * picture.size.width / max(picture.size.height, 1), height: height)
             }
         }
@@ -896,6 +912,8 @@ struct BrushDock: View {
     var leading: CGFloat?
     /// 印章: the seal is in the hand, and everything else back on the rest.
     var sealing = false
+    var selectedSeal: Seal?
+    var presenting: StudioItem?
     /// Whether there is the room to write each tool's name beside it.
     var named = true
     /// How far the rest runs on past the tray's rim, out of sight: the brushes lose that much
@@ -1034,6 +1052,8 @@ struct BrushDock: View {
                                 }
                         }
                         LiveBrushHead(kind: kind, inUse: selected, meter: meter, scale: scale)
+                            .opacity(presenting?.id == kind.id ? 0 : 1)
+                            .anchorPreference(key: DeskToolAnchor.self, value: .bounds) { presenting?.id == kind.id ? $0 : nil }
                             .frame(width: m.length + m.ferrule + 26 * scale + slide, height: m.diameter + 8)
                             .shadow(color: .black.opacity(selected ? 0.5 : 0.6), radius: selected ? 7 : 2.5, x: selected ? 5 : 2, y: selected ? 10 : 3)
                     }
@@ -1104,7 +1124,9 @@ private extension BrushDock {
                         .shadow(color: lettering.cut, radius: 0, y: 1)
                         .fixedSize()
                 }
-                SealStone(scale: scale)
+                SealStone(selected: selectedSeal, scale: scale)
+                    .opacity(presenting?.isSeal == true ? 0 : 1)
+                    .anchorPreference(key: DeskToolAnchor.self, value: .bounds) { presenting?.isSeal == true ? $0 : nil }
                     // Its head runs off the end of the rest, as the brushes' handles do.
                     .frame(width: m.bare + 43 * scale + slide, height: m.thickness + 8)
                     .shadow(color: .black.opacity(selected ? 0.5 : 0.6), radius: selected ? 7 : 2.5, x: selected ? 5 : 2, y: selected ? 10 : 3)

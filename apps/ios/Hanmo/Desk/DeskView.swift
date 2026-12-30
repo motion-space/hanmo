@@ -37,6 +37,7 @@ struct DeskView: View {
     /// 制印: the sheet a seal of one's own is cut on.
     @State private var makingSeal = false
     @State private var wantsSealMaker = false
+    @State private var studio: StudioItem?
     @State private var sharing = false
     /// The work's ink has been read and put on the sheet.
     @State private var laid = false
@@ -124,8 +125,6 @@ struct DeskView: View {
     /// The Duo upright and bent at the hinge, which runs across the middle of the screen: the
     /// sheet keeps to the half above the crease and the dock takes the whole half below it.
     private var folded: Bool { tall && hingeBent }
-    /// The space kept clear on either side of the crease.
-    private static let creaseGap: CGFloat = 22
 
     var body: some View {
         NavigationStack {
@@ -163,13 +162,17 @@ struct DeskView: View {
                 // What follows the system (felt and a tray set to 自动) still can.
                 .environment(\.systemScheme, systemScheme)
         }
-        .overlay { dockLayer }
+        .overlay {
+            dockLayer
+                .accessibilityElement(children: .contain)
+                .accessibilityHidden(studio != nil)
+        }
         // Over the tray as well: the old sheet is lifted clear of it all.
         .overlay { if let swap { PaperSwapOverlay(swap: swap).id(swap.id) } }
         // 特效：光影 falls on everything on the desk, the tray and what lies in it too.
         // Under the page that shares, none of the desk is seen: its light waits, and takes no
         // frames from what goes on there.
-        .overlay { DeskLight(paused: sharing || replay != nil) }
+        .overlay { DeskLight(paused: sharing || replay != nil || studio != nil) }
         .overlay { if resetting { resetCover } }
         .overlay(alignment: .top) {
             coupletSwitcher
@@ -196,12 +199,14 @@ struct DeskView: View {
             markDirty()
         }
         .onChanged(of: rubber) { canvas.setRubber($0) }
+        .onChanged(of: studio != nil) { canvas.view?.coveredByStudio = $0 }
         .onChanged(of: shown) { canvas.setDeskUp($0) }
         .onChanged(of: sheetShown) { if $0 { canvas.redraw() } }
         .onChanged(of: sealing) { on in
             if on { sealHand.takeUp() }
             canvas.setSeal(on ? sealHand : nil)
         }
+        .onChanged(of: sealHand.skin) { _ in if sealing { canvas.refreshSealSkin() } }
         .onChanged(of: sealHand.seal) { _ in if sealing { canvas.setSeal(sealHand) } }
         .onChanged(of: sealHand.paste) { _ in if sealing { canvas.setSeal(sealHand) } }
         .onChanged(of: snow) { canvas.setSnow($0, settled: artwork.snow?.fill ?? 0) }
@@ -228,10 +233,23 @@ struct DeskView: View {
         }
         .fullScreenCover(isPresented: Binding(get: { replay != nil }, set: { if !$0 { replay = nil } })) {
             if let replay {
-                PlaybackView(artwork: artwork, recording: replay, things: { TrayThings(session: session, paper: artwork.paper) })
+                PlaybackView(artwork: artwork, recording: replay, things: { TrayThings(session: session, paper: artwork.paper, seal: sealHand.seal) })
             }
         }
         .fullScreenCover(isPresented: $sharing) { sharePage }
+        .allowsHitTesting(studio == nil)
+        .accessibilityHidden(studio != nil)
+        .overlayPreferenceValue(DeskToolAnchor.self) { anchor in
+            if let studio {
+                GeometryReader { geo in
+                    ToolGallery(initial: studio, dock: anchor.map { geo[$0] }) {
+                        self.studio = nil
+                        sealHand.refreshSkin()
+                    }
+                }
+                .transition(.identity)
+            }
+        }
         .persistentSystemOverlays(.hidden)
         // Not before the work's own ink is on the sheet.
         .allowsHitTesting(laid)
@@ -281,7 +299,7 @@ struct DeskView: View {
                 Color.clear.allowsHitTesting(false)
                 Group {
                     if tall {
-                        tallDock(width: geo.size.width, height: folded ? geo.size.height / 2 - Self.creaseGap : nil)
+                        tallDock(width: geo.size.width, height: folded ? geo.size.height / 2 - Device.creaseGap : nil)
                     } else if compact {
                         phoneDock(size: geo.size)
                     } else {
@@ -517,7 +535,7 @@ struct DeskView: View {
             insets.bottom = canvas.maxY - dock.minY
         }
         // Bent at the hinge: the sheet stays above the crease, clear of it.
-        if folded { insets.bottom = max(insets.bottom, canvas.maxY - (canvas.minY + deskSize.height / 2 - Self.creaseGap)) }
+        if folded { insets.bottom = max(insets.bottom, canvas.maxY - (canvas.minY + deskSize.height / 2 - Device.creaseGap)) }
         return insets
     }
 
@@ -709,7 +727,7 @@ struct DeskView: View {
         } else {
             SharePanel(canvas: canvas, title: artwork.title, hasGuides: artwork.guide.style != .none,
                        hasCopybook: artwork.copybook?.isHidden == false && canvas.hasCopybookImage,
-                       snowSize: artwork.snow?.size, desk: desk, session: session, paper: artwork.paper,
+                       snowSize: artwork.snow?.size, desk: desk, session: session, paper: artwork.paper, seal: sealHand.seal,
                        diamond: artwork.couplet?.spec.single == true)
         }
     }
@@ -1108,6 +1126,8 @@ struct DeskView: View {
                 sealing = true
             }
         }
+        dock.selectedSeal = sealHand.seal
+        dock.presenting = studio
         dock.sealPanel = panelBinding(.seal)
         dock.named = named
         dock.tucked = tucked
@@ -1115,7 +1135,10 @@ struct DeskView: View {
         dock.panelEnd = panelEnd
         dock.leading = dockFrame.width > 1 ? dockFrame.minX + margin : nil
         dock.sealChoices = {
-            AnyView(SealPanel(hand: sealHand, onPick: { panel = nil }, onMake: {
+            AnyView(SealPanel(hand: sealHand, onPick: { panel = nil }, onEdit: {
+                studio = .seal(sealHand.seal)
+                panel = nil
+            }, onMake: {
                 wantsSealMaker = true
                 panel = nil
             }, onSize: { canvas.previewSeal($0) }).panelBackground().onDisappear {
@@ -1126,7 +1149,10 @@ struct DeskView: View {
             })
         }
         dock.brushPanel = panelBinding(.brush)
-        dock.brushChoices = AnyView(BrushPanel(session: session).panelBackground(scrolls: true))
+        dock.brushChoices = AnyView(BrushPanel(session: session) {
+            studio = .brush(session.brush)
+            panel = nil
+        }.panelBackground(scrolls: true))
         dock.rubberPanel = panelBinding(.eraser)
         dock.rubberChoices = AnyView(EraserPanel(session: session, hasGuides: artwork.guide.style != .none).panelBackground())
         return dock
@@ -1365,6 +1391,7 @@ struct DeskView: View {
     private func lay() async {
         let active = NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification)
         let work = artwork
+        async let previews: Void = ToolPictures.shared.loadTray(seal: sealHand.seal)
         let source = store.sheetSource(for: work)
         let paper = work.paper
         let guide = work.guide
@@ -1387,6 +1414,7 @@ struct DeskView: View {
             return await (ink, fine, rec, copyImg)
         }.value
 
+        await previews
         guard !Task.isCancelled else { return }
         if UIApplication.shared.applicationState == .background {
             for await _ in active { break }

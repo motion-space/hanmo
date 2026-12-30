@@ -1,6 +1,6 @@
 # 笔架上的毛笔和橡皮
 
-在 Blender 5.1.1 里编辑这两个工程。Git LFS 保存 `.blend` 原件，iOS 只用
+在 Blender 5.1.1 里编辑这两个工程。Git LFS 保存 `.blend` 原件，iOS 书桌沿用
 [`DeskTools` 资源目录](../../apps/ios/Hanmo/Assets.xcassets/DeskTools)里的透明 PNG。
 构建 App 无需安装 Blender。
 
@@ -10,6 +10,45 @@
 
 毛笔材质里的 `Ink traces`、`Lacquer` 和 `Brass` 节点组分别控制笔毛残墨、漆面磨痕和铜箍氧化。
 在着色器编辑器里调节各组的 `Wear`，设为 0 可还原该材质做旧前的外观。
+
+## 笔与印
+
+从笔架的「编辑笔身」或印章面板的「编辑章身」进入横排。摆不下整排时，右侧露出下一件的一部分。
+左右滑动可以停在任意位置，进出详情保留横排的位置。点开一件后，单指可向任意方向转动，
+双指可捏合缩放或扭转。双击模型或点底部百分比切换近景和全貌。点旁边的复位键回到初始视角，
+途中可以随时接手。转动或缩放时，上排编辑控件略向下淡出，松手后沿原路恢复。
+底部标签、百分比和复位键始终可见。镜头只影响查看，不改变保存的外观。
+
+「贴图」里的大小和位置分别调节。直接拖动数字或滑杆，双击对应读数可恢复原始大小或回到正中。
+背景从底部的笔身色渐变至黑色。载入贴图时按不透明度取色，全透明图沿用材质色，
+纯黑图保留很淡的中性光。改变视角或贴图位置不会重新取色。
+点勾后外观留在设备上。点返回或从左边缘向右滑出会放弃编辑。
+移除贴图并选回默认材质即可还原。换外观不会修改笔触、印面或已有作品。
+
+iOS 和 Web 共用 `BrushModels` 的四组网格、材质图和缩略图，以及
+[`BrushFinish.h`](../../apps/ios/Hanmo/Shaders/BrushFinish.h) 里的材质函数。
+书写和横排仅使用平面图。iOS 印章复用 [印章模型](../seal/) 的方章和长章，按印面长宽比选择。
+只有详情页加载所选物件的几何数据。印面继续由当前印章的刻字和印泥决定。
+
+在仓库根目录，用 Blender 5.3 重新生成网格和未打光的 Cycles 颜色图。
+第二个路径可省略，给出时会另存包含四支笔和七方内置印的可编辑工程。
+
+```sh
+git lfs pull --include="design/desk-tools/brushes.blend"
+mkdir -p build
+blender -b --factory-startup --python-exit-code 1 -P design/desk-tools/brush_models.py -- \
+  design/desk-tools/brushes.blend build/Hanmo-Studio.blend
+blender -b --factory-startup --python-exit-code 1 -P design/desk-tools/brush_materials.py
+```
+
+`.brush` 以 48 字节的小端 `HMB2` 头开头，包含顶点数、索引数和各部件尺寸。
+每个顶点 16 字节，依次为四个有符号短整数（坐标和部件）、四个有符号字节（法线和填充）与两个半精度 UV，
+其后是 16 位三角形索引。笔毫保留原始连续曲面。离线散毛用颜色图上的纤维细节表达，
+避免大幅缩小时出现成排断点。编辑器和笔架沿用同一根笔杆的圆周与轴向坐标。
+
+在 Xcode 的 Hanmo scheme 执行 Test 可检查模型、全笔取景、缩略图轮廓和外观存取。
+`pnpm test` 包含不同刷新率下的横滑、回弹和中断用例。改模型后同时检查近景、横排与书桌，
+并从 `ToolModel.gallery` 更新对应的 `gallery-*.png`，保留透明边缘。
 
 ## 重新渲染
 

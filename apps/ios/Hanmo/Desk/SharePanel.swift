@@ -22,6 +22,7 @@ struct SharePanel: View {
     /// The brush in use and the ink: what 托盘 draws. And the paper the pile in it has on top.
     let session: DeskSession
     let paper: PaperKind
+    let seal: Seal
     /// The sheet stands on its corner, a 斗方.
     var diamond = false
 
@@ -163,7 +164,10 @@ struct SharePanel: View {
             }
             if alive { formats }
         }
-        .onAppear(perform: refresh)
+        .task {
+            await ToolPictures.shared.loadTray(seal: seal)
+            if !Task.isCancelled { refresh() }
+        }
         // A clip is for this panel to hand on: with the panel gone it is given up, not left to
         // go on drawing over the writing and bring up a share sheet out of nowhere.
         .onDisappear { job?.cancel() }
@@ -283,7 +287,7 @@ struct SharePanel: View {
         stood = nil
         edged = nil
         lively = format != .image
-        if things == nil { things = TrayThings(session: session, paper: paper) }
+        if things == nil { things = TrayThings(session: session, paper: paper, seal: seal) }
         bare = canvas.picture(guides: guides, paper: !hidePaper, copybook: copybook, effects: effects, maxSide: 1400)
         preview = pictured()
         laid = placed

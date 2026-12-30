@@ -68,6 +68,7 @@ final class CanvasController: ObservableObject {
     /// 印章: the seal in the hand, which the pen and the fingers then press on the sheet instead
     /// of writing; nil puts it down. Call again when the hand takes up another seal.
     func setSeal(_ hand: SealHand?) { view?.setSeal(hand) }
+    func refreshSealSkin() { view?.refreshSealSkin() }
     /// Where the seal is held to show its face, in the window: its picture is there, and the
     /// stone itself leaves from there for the sheet, and comes back to it.
     func setSealHome(_ frame: CGRect) { view?.setSealHome(frame) }
@@ -769,7 +770,14 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             sealHolder.isUserInteractionEnabled = false
             sealHolder.addSubview(model)
         }
-        sealSolid = sealModel?.take(aspect: sealShape) ?? false
+        sealSolid = sealModel?.take(aspect: sealShape, skin: sealHand?.skin) ?? false
+    }
+
+    /// A finish arriving asynchronously must not reset a press or change the paste.
+    func refreshSealSkin() {
+        guard let hand = sealHand, let model = sealModel else { return }
+        model.take(aspect: sealShape, skin: hand.skin)
+        model.show(face: hand.faceImage, gold: hand.paste.isGold)
     }
 
     /// The dock is told whether the stone is away, and so whether to show its picture.
@@ -1569,11 +1577,19 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     // MARK: Rendering
 
+    /// The tool gallery covers the whole sheet. Preserve snow, ink and the
+    /// simulation state without submitting invisible frames underneath it.
+    var coveredByStudio = false {
+        didSet {
+            if coveredByStudio { isPaused = true } else { wake() }
+        }
+    }
+
     /// `full` when anything but the brush changed the picture: the whole view is drawn again,
     /// not just where the ink is moving.
     private func wake(full: Bool = true) {
         if full { needsFull = true }
-        guard let renderer, renderer.width > 0 else { return }
+        guard !coveredByStudio, let renderer, renderer.width > 0 else { return }
         // Whatever woke the view wants an answer at once, not at the drying rate.
         if preferredFramesPerSecond != 120 { preferredFramesPerSecond = 120 }
         lastActivity = CACurrentMediaTime()

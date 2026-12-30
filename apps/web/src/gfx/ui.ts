@@ -87,7 +87,7 @@ export class UI {
   focus: string | null = null;
   private clips: Rect[] = [];
   private scrolls: string[] = [];
-  private fxs: { blur: number; opacity: number }[] = [];
+  private fxs: { blur: number; opacity: number; hitTesting: boolean }[] = [];
   private springs = new Map<string, Spring>();
   private seenSprings = new Set<string>();
   private captures = new Map<number, Capture>();
@@ -207,9 +207,13 @@ export class UI {
    * Blurs (sigma, CSS px; rectangles get soft edges) and fades what is drawn until `popFx`, on top
    * of any effect already pushed. Glass (a slider's knob) only fades.
    */
-  pushFx(fx: { blur?: number; opacity?: number }) {
+  pushFx(fx: { blur?: number; opacity?: number; hitTesting?: boolean }) {
     const top = this.fxs[this.fxs.length - 1];
-    this.fxs.push({ blur: Math.hypot(top?.blur ?? 0, fx.blur ?? 0), opacity: (top?.opacity ?? 1) * (fx.opacity ?? 1) });
+    this.fxs.push({
+      blur: Math.hypot(top?.blur ?? 0, fx.blur ?? 0),
+      opacity: (top?.opacity ?? 1) * (fx.opacity ?? 1),
+      hitTesting: top?.hitTesting !== false && fx.hitTesting !== false,
+    });
   }
 
   popFx() {
@@ -332,7 +336,7 @@ export class UI {
   }
 
   region(r: Region) {
-    if (this.measuring) return;
+    if (this.measuring || this.fxs.at(-1)?.hitTesting === false) return;
     if (this.clip && r.clip === undefined) r.clip = this.clip;
     const scroll = this.scrolls[this.scrolls.length - 1];
     if (scroll && r.handOff === undefined && r.id !== scroll && (r.handOffAxis || (!r.onDown && !r.onMove && !r.onDragStart))) r.handOff = scroll;

@@ -1,6 +1,7 @@
 // Port of BrushHead in apps/ios/Hanmo/Desk/DeskObjects.swift: the head of a brush lying on its
 // side, tip to the left; the handle runs off the right edge.
 import type { BrushKind, RGB } from '@hanmo/core';
+import { brushPicture } from './brushFinish';
 import { add, mod, mul, shr, u64, xor } from '../u64';
 
 function hash01(i: number, salt: number) {
@@ -120,52 +121,57 @@ export function drawBrushHead(
 
   // Handle: lacquered bamboo.
   const hx = xh - 1, hy = cy - hr, hw = width - xh + 6, hh = hr * 2;
-  g = ctx.createLinearGradient(0, hy, 0, hy + hh);
-  g.addColorStop(0, shaded(kind.handle, 0.95));
-  g.addColorStop(0.24, shaded(kind.handle, 1.3));
-  g.addColorStop(0.52, shaded(kind.handle, 1));
-  g.addColorStop(1, shaded(kind.handle, 0.5));
-  ctx.fillStyle = g;
-  ctx.fillRect(hx, hy, hw, hh);
-  for (let i = 0; i < 6; i++) {
-    const y = hy + (0.12 + 0.76 * hash01(i, 7)) * hh;
-    ctx.beginPath();
-    ctx.moveTo(hx, y);
-    ctx.lineTo(hx + hw, y + (hash01(i, 8) - 0.5) * 0.8);
-    ctx.strokeStyle = i % 2 === 0 ? 'rgb(0 0 0 / 0.1)' : 'rgb(255 255 255 / 0.1)';
-    ctx.lineWidth = 0.5;
-    ctx.stroke();
-  }
-  ctx.save();
-  ctx.filter = 'blur(0.5px)';
-  ctx.beginPath();
-  ctx.moveTo(hx, cy - hr * 0.5);
-  ctx.lineTo(hx + hw, cy - hr * 0.5);
-  ctx.strokeStyle = 'rgb(255 255 255 / 0.3)';
-  ctx.lineWidth = Math.max(0.8, hr * 0.16);
-  ctx.stroke();
-  ctx.restore();
-  // A node of the bamboo.
-  const nodeX = xh + 34 * scale;
-  ctx.fillStyle = 'rgb(0 0 0 / 0.3)';
-  ctx.fillRect(nodeX, hy, 1, hh);
-  ctx.fillStyle = 'rgb(255 255 255 / 0.16)';
-  ctx.fillRect(nodeX + 1, hy, 1.2, hh);
-  // The maker's inscription, cut along the handle and filled with colour.
-  const lightHandle = kind.handle.r + kind.handle.g + kind.handle.b > 1.2;
-  ctx.fillStyle = lightHandle ? 'rgb(26 69 51 / 0.85)' : 'rgb(224 186 102 / 0.85)';
-  ctx.font = `600 ${Math.max(6.5, hr * 1.15)}px "Songti SC", "Noto Serif SC", serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  const glyphs = [...('翰墨' + kind.name)];
-  const step = Math.max(8, hr * 1.5);
-  glyphs.forEach((glyph, i) => {
+  const strip = brushPicture(kind.id)?.picture?.strip;
+  if (strip) {
+    ctx.drawImage(strip, hx, hy, Math.max(hw, hh * strip.width / strip.height), hh);
+  } else {
+    g = ctx.createLinearGradient(0, hy, 0, hy + hh);
+    g.addColorStop(0, shaded(kind.handle, 0.95));
+    g.addColorStop(0.24, shaded(kind.handle, 1.3));
+    g.addColorStop(0.52, shaded(kind.handle, 1));
+    g.addColorStop(1, shaded(kind.handle, 0.5));
+    ctx.fillStyle = g;
+    ctx.fillRect(hx, hy, hw, hh);
+    for (let i = 0; i < 6; i++) {
+      const y = hy + (0.12 + 0.76 * hash01(i, 7)) * hh;
+      ctx.beginPath();
+      ctx.moveTo(hx, y);
+      ctx.lineTo(hx + hw, y + (hash01(i, 8) - 0.5) * 0.8);
+      ctx.strokeStyle = i % 2 === 0 ? 'rgb(0 0 0 / 0.1)' : 'rgb(255 255 255 / 0.1)';
+      ctx.lineWidth = 0.5;
+      ctx.stroke();
+    }
     ctx.save();
-    ctx.translate(xh + 46 * scale + (glyphs.length - 1 - i) * step, cy);
-    ctx.rotate(Math.PI / 2);
-    ctx.fillText(glyph, 0, 0);
+    ctx.filter = 'blur(0.5px)';
+    ctx.beginPath();
+    ctx.moveTo(hx, cy - hr * 0.5);
+    ctx.lineTo(hx + hw, cy - hr * 0.5);
+    ctx.strokeStyle = 'rgb(255 255 255 / 0.3)';
+    ctx.lineWidth = Math.max(0.8, hr * 0.16);
+    ctx.stroke();
     ctx.restore();
-  });
+    // A node of the bamboo.
+    const nodeX = xh + 34 * scale;
+    ctx.fillStyle = 'rgb(0 0 0 / 0.3)';
+    ctx.fillRect(nodeX, hy, 1, hh);
+    ctx.fillStyle = 'rgb(255 255 255 / 0.16)';
+    ctx.fillRect(nodeX + 1, hy, 1.2, hh);
+    // The maker's inscription, cut along the handle and filled with colour.
+    const lightHandle = kind.handle.r + kind.handle.g + kind.handle.b > 1.2;
+    ctx.fillStyle = lightHandle ? 'rgb(26 69 51 / 0.85)' : 'rgb(224 186 102 / 0.85)';
+    ctx.font = `600 ${Math.max(6.5, hr * 1.15)}px "Songti SC", "Noto Serif SC", serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const glyphs = [...('翰墨' + kind.name)];
+    const step = Math.max(8, hr * 1.5);
+    glyphs.forEach((glyph, i) => {
+      ctx.save();
+      ctx.translate(xh + 46 * scale + (glyphs.length - 1 - i) * step, cy);
+      ctx.rotate(Math.PI / 2);
+      ctx.fillText(glyph, 0, 0);
+      ctx.restore();
+    });
+  }
 
   // Ferrule: dark horn, a cup on the big brush, bound with brass.
   const fr = cup ? R * 0.9 : hr * 1.08;

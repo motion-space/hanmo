@@ -18,6 +18,7 @@ import { host } from '../host';
 import { setDeskMaterial, type Desk } from '../prefs';
 import type { DeskSession } from '../session';
 import { drawBrushHead } from './brushHead';
+import { brushPicture } from './brushFinish';
 import { drawRubber } from './rubber';
 
 export type Content = (x: number, y: number, w: number) => number;
@@ -27,7 +28,7 @@ export function brushSprite(ui: UI, kind: BrushKind, w: number, h: number, opts:
   const load = Math.round((opts.load ?? 0) * 50) / 50;
   const sh = opts.shadow;
   return ui.sprites.get(
-    `brush|${kind.id}|${w.toFixed(1)}x${h.toFixed(1)}|${ink}|${load}|${opts.scale ?? 1}|${sh?.join(',') ?? ''}`,
+    `brush|${kind.id}|${brushPicture(kind.id)?.version ?? 0}|${w.toFixed(1)}x${h.toFixed(1)}|${ink}|${load}|${opts.scale ?? 1}|${sh?.join(',') ?? ''}`,
     w,
     h,
     (ctx) => {
@@ -91,7 +92,7 @@ export function penPanel(ui: UI, key: string, session: DeskSession, look: Look):
   };
 }
 
-export function brushPanel(ui: UI, key: string, session: DeskSession, look: Look): Content {
+export function brushPanel(ui: UI, key: string, session: DeskSession, look: Look, edit: () => void): Content {
   return (x, y, w) => {
     const s = session.get();
     let cy = y;
@@ -112,7 +113,9 @@ export function brushPanel(ui: UI, key: string, session: DeskSession, look: Look
         },
       });
     }
-    cy += 18;
+    cy += 10;
+    button(ui, `${key}.edit`, x, cy, '编辑笔身', 'cancel', look, edit, { w });
+    cy += 44 + 18;
     cy += sectionTitle(ui, `${key}.t2`, `粗细　最宽约 ${(s.brush.widthCM * s.brushScale).toFixed(1)} 厘米`, x, cy, look) + 8;
     cy += slider(ui, `${key}.scale`, { x, y: cy, w, value: s.brushScale, min: 0.5, max: 1.8, left: '细', right: '粗', look, onChange: (v) => session.setBrushScale(v) }) + 14;
     cy += note(ui, `${key}.n`, '手写笔用力下压笔画变粗、放倒笔杆出侧锋；用鼠标或手指时，行笔越慢笔画越粗。行笔快、墨少时出飞白。', x, cy, w, look);
@@ -220,11 +223,15 @@ export function pickImage(onPick: (file: File) => void) {
   const input = imageInput;
   // The same file may be picked twice running.
   input.value = '';
-  input.onchange = () => {
+  const read = () => {
     const file = input.files?.[0];
+    input.onchange = null;
+    input.value = '';
     if (file) onPick(file);
   };
+  input.onchange = read;
   input.click();
+  return () => { if (input.onchange === read) input.onchange = null; };
 }
 
 export interface CopybookSource {

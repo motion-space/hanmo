@@ -157,7 +157,14 @@ function txDone(tx: IDBTransaction): Promise<void> {
 
 const NONE: Insets = { top: 0, left: 0, right: 0, bottom: 0, blocks: [] };
 
-const at = (path: string) => new URL(path, document.baseURI);
+// The editor shares its source meshes and materials with the native app. Only the
+// asset URLs are in the bundle. A gallery doesn't fetch four models on startup.
+const models = import.meta.glob<string>([
+  '../../../../design/desk-tools/BrushModels/*.{brush,jpg,png}',
+  '!../../../../design/desk-tools/BrushModels/*{seal,square,tall}*',
+], { eager: true, query: '?url', import: 'default' });
+
+const at = (path: string) => new URL(models[`../../../../design/desk-tools/${path}`] ?? path, document.baseURI);
 
 export const host: Host = {
   ready: Promise.resolve(),
@@ -290,7 +297,11 @@ export const host: Host = {
     hasBlob: async (key) => !!(await host.db.getBlob(key)),
     putBlob: (key, blob) =>
       withDB<unknown>(
-        (d) => request(d.transaction('blobs', 'readwrite').objectStore('blobs').put(blob, key)),
+        (d) => {
+          const tx = d.transaction('blobs', 'readwrite');
+          tx.objectStore('blobs').put(blob, key);
+          return txDone(tx);
+        },
         () => {
           memBlobs.set(key, blob);
         },
