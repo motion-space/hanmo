@@ -13,7 +13,7 @@ import { BrushShelf, shelfLayout } from './brushShelf';
 const dark: C = [0.055, 0.055, 0.055, 1];
 const light: C = [0.965, 0.965, 0.965, 1];
 const control: C = [0.145, 0.145, 0.145, 1];
-const glowGain = 1.05;
+const glowGain = 1.1025;
 const finishes = {
   rosewood: [0.78, 0.32, 0.15], jade: [0.38, 0.79, 0.65],
   lacquer: [0.32, 0.25, 0.17], silver: [0.71, 0.76, 0.82],

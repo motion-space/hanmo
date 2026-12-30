@@ -57,7 +57,7 @@ struct ToolFinish: Equatable, Codable {
     func isOriginal(photo: CGImage?) -> Bool { material == .original && photo == nil }
 
     /// The two stops share the same gain. The top quarter stays black.
-    static let glowGain = 1.05
+    static let glowGain = 1.1025
 
     /// Sample once per image. Transparent padding contributes no colour.
     /// Keep a faint neutral reflection even for ink-black artwork.

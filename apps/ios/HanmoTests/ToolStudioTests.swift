@@ -102,7 +102,8 @@ final class ToolStudioTests: XCTestCase {
         XCTAssertEqual(black, 0.18, accuracy: 0.001)
         XCTAssertEqual(black, green)
         XCTAssertEqual(black, blue)
-        XCTAssertEqual(0.21 * ToolFinish.glowGain, 0.2205, accuracy: 1e-9)
+        XCTAssertEqual(0.045 * ToolFinish.glowGain, 0.0496125, accuracy: 1e-9)
+        XCTAssertEqual(0.21 * ToolFinish.glowGain, 0.231525, accuracy: 1e-9)
     }
 
     func testShelfShowsPartOfTheNextStoneOnlyWhenItOverflows() {
