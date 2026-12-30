@@ -216,6 +216,9 @@ struct PlaybackView: View {
 
     private func open() async {
         guard player.stage == nil else { return }
+        // Replay can open straight from the gallery, without laying out a desk first.
+        await ToolPictures.shared.loadTray(seal: Seal.builtIn[0])
+        guard !Task.isCancelled else { return }
         copybookImage = store.loadCopybook(for: artwork)
         guard let made = await ReplayClip.sheet(for: artwork, copybookImage: copybookImage, longest: ReplayPlayer.sharpest), !Task.isCancelled,
               let scene = ReplayScene(device: made.renderer.device, diamond: diamond) else {

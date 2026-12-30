@@ -415,6 +415,22 @@ final class SealHand: ObservableObject {
     }
     /// The face turned up to the eye: stone where it is bare, red where the paste has taken.
     @Published private(set) var faceImage: UIImage?
+    @Published private(set) var skin: UIImage?
+    private var skinLoad: Task<Void, Never>?
+    private var skinVersion: Int?
+
+    func refreshSkin() {
+        guard !trial, loaded else { return }
+        let version = ToolPictures.shared.updates[StudioItem.seal(seal).id, default: 0]
+        guard version != skinVersion else { return }
+        skinVersion = version
+        skinLoad?.cancel()
+        skinLoad = Task { [weak self, seal] in
+            let result = await ToolFinishStore.shared.skin(seal)
+            guard !Task.isCancelled, let self, self.seal == seal else { return }
+            skin = result
+        }
+    }
     /// Where the paste lies on the face, as the print would have it: white where there is a
     /// full coat, clear where there is none.
     @Published private(set) var pasteMap: UIImage?
@@ -434,12 +450,15 @@ final class SealHand: ObservableObject {
     /// The seal taken in the hand: its face is read, if it has not been yet, and what to do
     /// with it next is said again, by whether there is paste on it.
     func takeUp() {
-        if !loaded { load() }
+        if !loaded { load() } else { refreshSkin() }
         tip = pasteMean < 0.15 ? .pat : .ready
     }
 
     private func load() {
         loaded = true
+        skin = nil
+        skinVersion = nil
+        refreshSkin()
         cut = SealFace(seal)
         coat = [Float](repeating: 0, count: SealGrid.count)
         tip = .pat

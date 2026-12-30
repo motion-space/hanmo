@@ -18,6 +18,7 @@
 // browser to browser.
 import type { BrushKind } from '@hanmo/core';
 import { brushMetrics, drawBrushHead } from './brushHead';
+import { brushPicture } from './brushFinish';
 
 /** How the brush leans: from the tip, down and to the right, so the tip points up-left. */
 const ANGLE = (58 * Math.PI) / 180;
@@ -354,7 +355,7 @@ export class BrushCursor {
     if (natural > MAX_LENGTH) scale *= MAX_LENGTH / natural;
     const dpr = this.dpr;
     const shapeKey = `${kind.id}|${scale.toFixed(4)}|${dpr}`;
-    const key = `${shapeKey}|${look.ink.map((v) => v.toFixed(3)).join(',')}|${load}`;
+    const key = `${shapeKey}|${brushPicture(kind.id)?.version ?? 0}|${look.ink.map((v) => v.toFixed(3)).join(',')}|${load}`;
     if (this.head?.key === key) return this.head;
     const { m, length } = full(scale);
     const w = Math.ceil(length), h = Math.ceil(m.diameter + 6);

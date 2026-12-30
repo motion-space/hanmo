@@ -1,0 +1,96 @@
+import XCTest
+import UIKit
+@testable import Hanmo
+
+final class ToolStudioTests: XCTestCase {
+    func testBrushProfilesAndPortraits() throws {
+        let stops = ["xiaokai": 44, "zhongkai": 51, "dakai": 56, "dou": 78]
+        for brush in BrushKind.presets {
+            let model = try ToolModel(.brush(brush))
+            XCTAssertEqual(Int((100 * model.minimum(0.66)).rounded()), stops[brush.id])
+            let image = try model.gallery(.init(finish: .init(), photo: nil))
+            let portrait = try XCTUnwrap(image.cgImage)
+            let w = portrait.width, h = portrait.height
+            let context = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(portrait, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            // A complete tip and cap must fit. Sparse flyaways must never turn into
+            // a second broken contour at shelf resolution.
+            let rows = (0..<h).filter { bytes[4 * ($0 * w + w / 2) + 3] > 127 }
+            let top = try XCTUnwrap(rows.first)
+            let bottom = try XCTUnwrap(rows.last)
+            XCTAssertGreaterThan(top, 0)
+            XCTAssertLessThan(bottom, h - 1)
+            XCTAssertGreaterThan(bottom - top, 3 * h / 4)
+            for y in (top + 5)..<(top + h / 7) {
+                let row = (0..<w).filter { bytes[4 * (y * w + $0) + 3] > 127 }
+                if let a = row.first, let b = row.last {
+                    XCTAssertEqual(b - a + 1, row.count, "\(brush.id) at row \(y)")
+                }
+            }
+            withExtendedLifetime(context) {}
+        }
+    }
+
+    @MainActor
+    func testColdPreviewAndReset() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ToolFinishStore(root: root)
+        let brush = StudioItem.brush(BrushKind.presets[1])
+        let model = try ToolModel(brush)
+        let source = try XCTUnwrap(UIImage(named: "Jade-feicui")?.pngData())
+        let photo = try ToolFinish.decode(source)
+        let pose = ToolModel.Pose(finish: .init(zoom: 1.75, shift: 0.1), photo: try model.texture(photo))
+        let saved = try await store.save(model, pose: pose, photo: photo)
+        let preview = try XCTUnwrap(saved)
+        // Both the process-wide cache and the storage actor are new.
+        let cold = ToolPictures(store: ToolFinishStore(root: root))
+        await cold.loadTray(seal: Seal.builtIn[0])
+        let loaded = try XCTUnwrap(cold.previews[brush.id])
+        XCTAssertEqual(loaded.gallery.pngData(), preview.gallery.pngData())
+        XCTAssertEqual(loaded.desk.pngData(), preview.desk.pngData())
+        XCTAssertEqual(cold.previews.count, 1)
+        let reset = try await store.save(model, pose: .init(finish: .init(), photo: nil), photo: nil)
+        cold.publish(reset, for: brush)
+        XCTAssertNil(cold.previews[brush.id])
+        let next = ToolPictures(store: ToolFinishStore(root: root))
+        await next.loadTray(seal: Seal.builtIn[0])
+        XCTAssertNil(next.previews[brush.id])
+    }
+
+    func testFinishRoundTrip() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ToolFinishStore(root: root)
+        let source = try XCTUnwrap(UIImage(named: "Jade-feicui")?.jpegData(compressionQuality: 0.8))
+        let image = try ToolFinish.decode(source)
+        XCTAssertLessThanOrEqual(max(image.width, image.height), 1536)
+        XCTAssertThrowsError(try ToolFinish.decode(Data([10, 20, 30])))
+        for kind in BrushKind.presets.map(StudioItem.brush) + Seal.builtIn.map(StudioItem.seal) {
+            let model = try ToolModel(kind)
+            if kind.isSeal { XCTAssertLessThan(model.minimum(0.66), 0.9) }
+            let wrap = ToolFinish(material: .silver, zoom: 1.25, shift: -0.4)
+            let pose = ToolModel.Pose(finish: wrap, photo: try model.texture(image))
+            let saved = try await store.save(model, pose: pose, photo: image)
+            XCTAssertNotNil(saved)
+            let (finish, restored) = try await ToolFinishStore(root: root).read(kind)
+            XCTAssertEqual(finish, wrap)
+            XCTAssertEqual(restored?.width, image.width)
+            if case .seal(let seal) = kind {
+                let skin = await store.skin(seal)
+                XCTAssertNotNil(skin)
+            }
+            let plain = ToolModel.Pose(finish: .init(material: .rosewood), photo: nil)
+            _ = try await store.save(model, pose: plain, photo: nil)
+            let (material, removed) = try await store.read(kind)
+            XCTAssertEqual(material, plain.finish)
+            XCTAssertNil(removed)
+            _ = try await store.save(model, pose: .init(finish: .init(), photo: nil), photo: nil)
+            let thumbnail = await store.preview(kind)
+            XCTAssertNil(thumbnail)
+        }
+    }
+}

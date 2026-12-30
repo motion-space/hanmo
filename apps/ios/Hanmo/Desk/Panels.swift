@@ -725,6 +725,7 @@ struct PenSettings: View {
 
 struct BrushPanel: View {
     @ObservedObject var session: DeskSession
+    let edit: () -> Void
 
     var body: some View {
         // There is more of it than half a phone's screen is tall.
@@ -764,6 +765,7 @@ struct BrushPanel: View {
                     .buttonStyle(.plain)
                 }
             }
+            StudioButton(title: "编辑笔身", name: session.brush.localizedName, action: edit)
             PanelSection(title: "粗细　最宽约 \(String(format: "%.1f", session.brush.widthCM * session.brushScale)) 厘米") {
                 PanelSlider(title: nil, value: $session.brushScale.double, range: 0.5...1.8, low: .dotSmall, high: .dotLarge, named: "粗细")
             }

@@ -10,6 +10,8 @@ import { DeskSession } from '../session';
 import { store } from '../store';
 import { BRUSH_LEAN, BrushCursor } from './brushCursor';
 import { brushMetrics } from './brushHead';
+import { BrushEditor } from './brushEditor';
+import { loadBrushPictures } from './brushFinish';
 import { rubberMetrics } from './rubber';
 import { EMBED } from '../embed';
 import { host } from '../host';
@@ -162,6 +164,7 @@ export class DeskScreen {
   private layout: DeskLayout | null = null;
   /** The brush drawn under a mouse on the sheet. */
   private cursor: BrushCursor;
+  private editor: BrushEditor | null = null;
   /** A picture picked for the copybook is being read; the last one could not be. */
   private readingCopybook = false;
   private copybookFailed = false;
@@ -221,9 +224,11 @@ export class DeskScreen {
   /** Reads the ink and lays the sheet out. */
   async load() {
     const work = this.artwork;
+    const previews = loadBrushPictures();
     const [ink, fine, recording, picture] = this.ephemeral
       ? [null, null, null, null]
       : await Promise.all([store.loadInk(work), store.loadFine(work), store.loadRecording(work), work.copybook ? store.loadCopybook(work) : null]);
+    await previews;
     if (this.disposed) return;
     this.paper.layOut(work.widthCM, work.heightCM, ink, fine, recording);
     this.paper.setCopybook(work.copybook ?? null);
@@ -235,6 +240,7 @@ export class DeskScreen {
 
   dispose() {
     this.disposed = true;
+    this.editor?.dispose();
     clearTimeout(this.saveTimer);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     removeEventListener('pagehide', this.onPageHide);
@@ -616,13 +622,13 @@ export class DeskScreen {
   }
 
   undo() {
-    if (this.closing || !this.paper.canUndo || this.paper.writing) return;
+    if (this.editor || this.closing || !this.paper.canUndo || this.paper.writing) return;
     this.paper.undo();
     this.markInkDirty();
   }
 
   redo() {
-    if (this.closing || !this.paper.canRedo || this.paper.writing) return;
+    if (this.editor || this.closing || !this.paper.canRedo || this.paper.writing) return;
     this.paper.redo();
     this.markInkDirty();
   }
@@ -630,6 +636,10 @@ export class DeskScreen {
   /** Closes what is open; false when nothing was. */
   escape() {
     if (this.closing) return true;
+    if (this.editor) {
+      this.editor.cancel();
+      return true;
+    }
     if (this.saveFailed) {
       this.saveFailed = null;
       return true;
@@ -734,11 +744,12 @@ export class DeskScreen {
   // MARK: Frames
 
   get active() {
-    return this.paper.active || this.ink.stone.active || this.water.stone.active;
+    return !this.editor && (this.paper.active || this.ink.stone.active || this.water.stone.active);
   }
 
   /** Moves the ink on and tells the compositor what changed. */
   step() {
+    if (this.editor) return;
     const p = this.paper;
     p.dpr = this.gfx.dpr;
     if (p.ready && p.active) {
@@ -764,6 +775,7 @@ export class DeskScreen {
 
   build(ui: UI) {
     this.lastUI = ui;
+    if (this.editor) return this.editor.build();
     const desk = currentDesk();
     const look = desk.look;
     const L = deskLayout(ui.width, ui.height, this.headerButtons);
@@ -1360,7 +1372,16 @@ export class DeskScreen {
     pop('desk', 380, deskPanel(ui, 'deskpanel', desk));
     pop('pen', 340, penPanel(ui, 'penpanel', this.session, look));
     pop('ink', 340, inkPanel(ui, 'inkpanel', this.session, look));
-    pop('brush', 340, brushPanel(ui, 'brushpanel', this.session, look), 'left');
+    pop('brush', 340, brushPanel(ui, 'brushpanel', this.session, look, () => {
+      if (this.editor || this.paper.writing) return;
+      this.panel = null;
+      this.cursor.hide();
+      this.editor = new BrushEditor(this.session.get().brush, ui, () => {
+        this.editor?.dispose();
+        this.editor = null;
+        this.hooks.invalidate();
+      });
+    }), 'left');
     const sheet = this.editingSheet;
     const resized = !!sheet && (sheet.widthCM !== this.artwork.widthCM || sheet.heightCM !== this.artwork.heightCM);
     sheetEditor(ui, 'sheet', {

@@ -45,7 +45,7 @@ struct SealFaceView: View {
             let side = min(geo.size.width, geo.size.height)
             if SealArt.solid, let art = SealArt.face(of: hand.seal), let face = hand.faceImage {
                 // The stone itself, as it is when it leaves for the sheet.
-                SealStoneFace(face: face, gold: hand.paste.isGold, corners: art.corners)
+                SealStoneFace(face: face, skin: hand.skin, gold: hand.paste.isGold, corners: art.corners)
                     .frame(width: side / SealStoneView.room, height: side / SealStoneView.room)
                     .shadow(color: .black.opacity(0.2), radius: side * 0.1, x: side * 0.015, y: side * 0.06)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
@@ -136,6 +136,7 @@ struct SealPanel: View {
     @ObservedObject var hand: SealHand
     @ObservedObject private var shelf = SealShelf.shared
     var onPick: () -> Void = {}
+    var onEdit: () -> Void
     /// The hand asks to have a seal of its own cut.
     var onMake: () -> Void = {}
     /// The hand is on the size's slider, or has come off it: the sheet shows the print while it is.
@@ -164,6 +165,7 @@ struct SealPanel: View {
                         .accessibilityAddTraits(paste == hand.paste ? .isSelected : [])
                 }
             }
+            StudioButton(title: "编辑章身", name: hand.seal.text, action: onEdit)
             Text("印章").font(.system(size: 15, weight: .semibold))
                 .padding(.top, 6)
             // The shelf grows with every seal made: past four rows it scrolls, so the last row

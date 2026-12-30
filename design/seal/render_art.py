@@ -10,8 +10,6 @@ import bpy
 import numpy as np
 from mathutils import noise as mnoise, Vector
 
-MASKS, OUT = sys.argv[sys.argv.index("--") + 1:][:2]
-
 
 # --- scene ------------------------------------------------------------------------------------
 
@@ -338,18 +336,23 @@ def beast(mat, at_z, size, yaw, broad=1.0):
     spiral((0.37, 0.05, 0.43), 0.065, 0.036, 1.2, start=3.4, flat=1.3)
 
     mesh = bpy.data.meshes.new("beast")
+    # Each curl uses the very same sphere topology. Building the next one in a
+    # growing BMesh makes Blender revisit every previous sphere on each call.
     bm = bmesh.new()
-    for c, r in parts:
-        made = bmesh.ops.create_uvsphere(bm, u_segments=20, v_segments=12, radius=1.0)
-        for v in made["verts"]:
-            v.co = Vector((v.co.x * r.x + c.x, v.co.y * r.y + c.y, v.co.z * r.z + c.z))
-    # Sized to the stone and turned, then stood on its top.
-    rot = math.cos(yaw), math.sin(yaw)
-    for v in bm.verts:
-        x, y, z = v.co * size
-        v.co = Vector((x * rot[0] - y * rot[1], x * rot[1] + y * rot[0], at_z + z - 0.01))
-    bm.to_mesh(mesh)
+    bmesh.ops.create_uvsphere(bm, u_segments=20, v_segments=12, radius=1.0)
+    bm.verts.index_update()
+    unit = np.array([tuple(v.co) for v in bm.verts])
+    faces = [[v.index for v in face.verts] for face in bm.faces]
     bm.free()
+    centers, radii = (np.array([tuple(v) for v in values]) for values in zip(*parts))
+    points = (unit * radii[:, None, :] + centers[:, None, :]).astype("f4")
+    points *= size
+    x, y, z = points.reshape(-1, 3).astype("f8").T
+    c, s = math.cos(yaw), math.sin(yaw)
+    vertices = np.column_stack((x*c - y*s, x*s + y*c, at_z + z - 0.01))
+    mesh.from_pydata(vertices.tolist(), [], [
+        [offset + v for v in face] for offset in range(0, len(vertices), len(unit)) for face in faces
+    ])
     obj = link(bpy.data.objects.new("beast", mesh))
     re = obj.modifiers.new("melt", "REMESH")
     re.mode = "VOXEL"
@@ -699,4 +702,6 @@ def main():
             job()
 
 
-main()
+if __name__ == "__main__":
+    MASKS, OUT = sys.argv[sys.argv.index("--") + 1:][:2]
+    main()

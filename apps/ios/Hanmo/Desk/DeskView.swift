@@ -37,6 +37,8 @@ struct DeskView: View {
     /// 制印: the sheet a seal of one's own is cut on.
     @State private var makingSeal = false
     @State private var wantsSealMaker = false
+    @State private var pendingTool: StudioItem?
+    @State private var studio: StudioItem?
     @State private var sharing = false
     /// The work's ink has been read and put on the sheet.
     @State private var laid = false
@@ -169,7 +171,7 @@ struct DeskView: View {
         // 特效：光影 falls on everything on the desk, the tray and what lies in it too.
         // Under the page that shares, none of the desk is seen: its light waits, and takes no
         // frames from what goes on there.
-        .overlay { DeskLight(paused: sharing || replay != nil) }
+        .overlay { DeskLight(paused: sharing || replay != nil || studio != nil) }
         .overlay { if resetting { resetCover } }
         .overlay(alignment: .top) {
             coupletSwitcher
@@ -202,6 +204,7 @@ struct DeskView: View {
             if on { sealHand.takeUp() }
             canvas.setSeal(on ? sealHand : nil)
         }
+        .onChanged(of: sealHand.skin) { _ in if sealing { canvas.refreshSealSkin() } }
         .onChanged(of: sealHand.seal) { _ in if sealing { canvas.setSeal(sealHand) } }
         .onChanged(of: sealHand.paste) { _ in if sealing { canvas.setSeal(sealHand) } }
         .onChanged(of: snow) { canvas.setSnow($0, settled: artwork.snow?.fill ?? 0) }
@@ -228,10 +231,13 @@ struct DeskView: View {
         }
         .fullScreenCover(isPresented: Binding(get: { replay != nil }, set: { if !$0 { replay = nil } })) {
             if let replay {
-                PlaybackView(artwork: artwork, recording: replay, things: { TrayThings(session: session, paper: artwork.paper) })
+                PlaybackView(artwork: artwork, recording: replay, things: { TrayThings(session: session, paper: artwork.paper, seal: sealHand.seal) })
             }
         }
         .fullScreenCover(isPresented: $sharing) { sharePage }
+        .fullScreenCover(item: $studio, onDismiss: { sealHand.refreshSkin() }) { tool in
+            ToolGallery(initial: tool)
+        }
         .persistentSystemOverlays(.hidden)
         // Not before the work's own ink is on the sheet.
         .allowsHitTesting(laid)
@@ -709,7 +715,7 @@ struct DeskView: View {
         } else {
             SharePanel(canvas: canvas, title: artwork.title, hasGuides: artwork.guide.style != .none,
                        hasCopybook: artwork.copybook?.isHidden == false && canvas.hasCopybookImage,
-                       snowSize: artwork.snow?.size, desk: desk, session: session, paper: artwork.paper,
+                       snowSize: artwork.snow?.size, desk: desk, session: session, paper: artwork.paper, seal: sealHand.seal,
                        diamond: artwork.couplet?.spec.single == true)
         }
     }
@@ -1108,6 +1114,7 @@ struct DeskView: View {
                 sealing = true
             }
         }
+        dock.selectedSeal = sealHand.seal
         dock.sealPanel = panelBinding(.seal)
         dock.named = named
         dock.tucked = tucked
@@ -1115,18 +1122,32 @@ struct DeskView: View {
         dock.panelEnd = panelEnd
         dock.leading = dockFrame.width > 1 ? dockFrame.minX + margin : nil
         dock.sealChoices = {
-            AnyView(SealPanel(hand: sealHand, onPick: { panel = nil }, onMake: {
+            AnyView(SealPanel(hand: sealHand, onPick: { panel = nil }, onEdit: {
+                pendingTool = .seal(sealHand.seal)
+                panel = nil
+            }, onMake: {
                 wantsSealMaker = true
                 panel = nil
             }, onSize: { canvas.previewSeal($0) }).panelBackground().onDisappear {
                 // Only once the panel has gone: a sheet does not come up over one that is leaving.
+                if let pendingTool {
+                    studio = pendingTool
+                    self.pendingTool = nil
+                }
                 guard wantsSealMaker else { return }
                 wantsSealMaker = false
                 makingSeal = true
             })
         }
         dock.brushPanel = panelBinding(.brush)
-        dock.brushChoices = AnyView(BrushPanel(session: session).panelBackground(scrolls: true))
+        dock.brushChoices = AnyView(BrushPanel(session: session) {
+            pendingTool = .brush(session.brush)
+            panel = nil
+        }.panelBackground(scrolls: true).onDisappear {
+            guard let pendingTool else { return }
+            studio = pendingTool
+            self.pendingTool = nil
+        })
         dock.rubberPanel = panelBinding(.eraser)
         dock.rubberChoices = AnyView(EraserPanel(session: session, hasGuides: artwork.guide.style != .none).panelBackground())
         return dock
@@ -1365,6 +1386,7 @@ struct DeskView: View {
     private func lay() async {
         let active = NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification)
         let work = artwork
+        async let previews: Void = ToolPictures.shared.loadTray(seal: sealHand.seal)
         let source = store.sheetSource(for: work)
         let paper = work.paper
         let guide = work.guide
@@ -1387,6 +1409,7 @@ struct DeskView: View {
             return await (ink, fine, rec, copyImg)
         }.value
 
+        await previews
         guard !Task.isCancelled else { return }
         if UIApplication.shared.applicationState == .background {
             for await _ in active { break }

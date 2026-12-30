@@ -32,6 +32,10 @@ targets:
       - path: Hanmo/Seals
         type: folder
         buildPhase: resources
+      # Indexed Blender meshes shared with the WebGL brush editor.
+      - path: ../../design/desk-tools/BrushModels
+        type: folder
+        buildPhase: resources
       # The seal script, which the app does not carry: an on-demand resource, fetched from the
       # store the first time a seal is to be cut.
       - path: Hanmo/SealFonts
@@ -69,11 +73,27 @@ targets:
         # it carries them.
         Debug:
           EMBED_ASSET_PACKS_IN_PRODUCT_BUNDLE: YES
+  HanmoTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: HanmoTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: so.oooo.hanmo.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+    dependencies:
+      - target: Hanmo
 schemes:
   Hanmo:
     build:
       targets:
         Hanmo: all
+    test:
+      config: Debug
+      targets:
+        - HanmoTests
     run:
       config: Debug
       # Purchases made in a run from Xcode go to this local stand-in, not the App Store.
