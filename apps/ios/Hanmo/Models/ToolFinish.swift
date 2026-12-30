@@ -56,8 +56,11 @@ struct ToolFinish: Equatable, Codable {
 
     func isOriginal(photo: CGImage?) -> Bool { material == .original && photo == nil }
 
-    /// Sample once when a picture changes. Unpremultiply so transparent padding
-    /// doesn't turn the tint black.
+    /// The two stops share the same gain. The top quarter stays black.
+    static let glowGain = 1.05
+
+    /// Sample once per image. Transparent padding contributes no colour.
+    /// Keep a faint neutral reflection even for ink-black artwork.
     static func tint(_ image: CGImage) -> Color? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let sample = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
@@ -67,7 +70,9 @@ struct ToolFinish: Equatable, Codable {
         sample.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let a = Double(pixel[3])
         guard a > 0 else { return nil }
-        return Color(red: Double(pixel[0]) / a, green: Double(pixel[1]) / a, blue: Double(pixel[2]) / a)
+        let rgb = SIMD3(Double(pixel[0]), Double(pixel[1]), Double(pixel[2])) / a
+        let light = rgb + max(0, 0.18 - rgb.max())
+        return Color(red: light.x, green: light.y, blue: light.z)
     }
 
     /// Decode at the resolution of the wrap, apply EXIF orientation, drop location and

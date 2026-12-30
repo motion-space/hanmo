@@ -24,8 +24,7 @@ struct ToolEditor: View {
     @State private var finish = ToolFinish()
     @State private var revision = 0
     @State private var photo: CGImage?
-    @State private var photoTint: Color?
-    @State private var texture: MTLTexture?
+    @State private var wrap: Wrap?
     @State private var orbit = ToolOrbit()
     @GestureState private var pinch: CGFloat?
     @State private var turning = false
@@ -38,10 +37,23 @@ struct ToolEditor: View {
     @State private var reading = false
     @State private var saving = false
     @State private var initial = ToolFinish()
-    @State private var initialTexture: MTLTexture?
-    @State private var replacedPhoto = false
+    @State private var initialWrap: Wrap?
     @State private var problem: LocalizedStringKey?
     @State private var request: Task<Void, Never>?
+
+    /// Make texture and reflection together, off the main thread. Cancelling
+    /// restores both without keeping a second decoded copy of the photo.
+    private struct Wrap {
+        let texture: MTLTexture
+        let tint: Color?
+
+        init(_ image: CGImage, model: ToolModel) throws {
+            texture = try model.texture(image)
+            tint = ToolFinish.tint(image)
+        }
+    }
+
+    private var hasChanges: Bool { finish != initial || wrap?.texture !== initialWrap?.texture }
 
     var body: some View {
         GeometryReader { geo in content(geo) }
@@ -102,10 +114,10 @@ struct ToolEditor: View {
         orbit.stop()
         request?.cancel()
         if !started { onExit(); return }
-        if !saved, finish != initial || texture !== initialTexture {
+        if !saved, hasChanges {
             changeFinish {
                 finish = initial
-                texture = initialTexture
+                wrap = initialWrap
             }
         }
         withAnimation(motion, completionCriteria: .removed) {
@@ -151,11 +163,11 @@ struct ToolEditor: View {
         let reveal: CGFloat = model == nil && problem != nil ? 1 : progress
         return ZStack {
             LinearGradient(stops: [.init(color: .black, location: 0.24),
-                                   .init(color: tint.opacity(0.045), location: 0.55),
-                                   .init(color: tint.opacity(0.21), location: 1)],
+                                   .init(color: tint.opacity(0.045 * ToolFinish.glowGain), location: 0.55),
+                                   .init(color: tint.opacity(0.21 * ToolFinish.glowGain), location: 1)],
                            startPoint: .top, endPoint: .bottom)
                 .background(.black).ignoresSafeArea()
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: tint)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.30), value: tint)
                 .opacity(reveal)
             if let model {
                 stage(model, shown, lower: lower)
@@ -229,7 +241,7 @@ struct ToolEditor: View {
             let source = ToolModel.Source(center: (origin.midY - region.minY) / max(1, height),
                                           height: origin.height / max(1, height))
             let amount = reduceMotion ? 1 : progress
-            let pose = ToolModel.Pose(finish: finish, photo: texture, camera: cameraNow,
+            let pose = ToolModel.Pose(finish: finish, photo: wrap?.texture, camera: cameraNow,
                                       source: source, progress: amount)
             ToolViewport(model: model, pose: pose, size: geo.size, revision: revision, onReady: begin)
                 .frame(width: geo.size.width, height: height)
@@ -289,8 +301,7 @@ struct ToolEditor: View {
                     Button("移除贴图", role: .destructive) {
                         changeFinish {
                             photo = nil
-                            photoTint = nil
-                            texture = nil
+                            wrap = nil
                             finish.zoom = 1
                             finish.shift = 0
                             problem = nil
@@ -305,7 +316,7 @@ struct ToolEditor: View {
     }
 
     private var tint: Color {
-        if let photoTint { return photoTint }
+        if let tint = wrap?.tint { return tint }
         switch finish.material {
         case .original:
             if case .brush(let brush) = kind { return brush.handle.color }
@@ -334,9 +345,8 @@ struct ToolEditor: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(control, in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 0.5))
-            // Keep the row mounted so the camera, tabs and draft stay put.
-            .opacity(inspecting ? 0 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: inspecting ? 0.10 : 0.16), value: inspecting)
+            .modifier(AdjustmentVisibility(amount: inspecting ? 0 : 1, reduced: reduceMotion))
+            .animation(reduceMotion ? nil : .smooth(duration: inspecting ? 0.18 : 0.30), value: inspecting)
             .allowsHitTesting(!inspecting)
             .accessibilityHidden(inspecting)
 
@@ -439,13 +449,12 @@ struct ToolEditor: View {
             do {
                 let (saved, image) = try await ToolFinishStore.shared.read(kind)
                 if let image {
-                    texture = try await Task.detached(priority: .userInitiated) { try brush.texture(image) }.value
+                    wrap = try await Task.detached(priority: .userInitiated) { try Wrap(image, model: brush) }.value
                 }
                 finish = saved
                 initial = saved
                 photo = image
-                photoTint = image.flatMap(ToolFinish.tint)
-                initialTexture = texture
+                initialWrap = wrap
             } catch {
                 problem = "这张图片读不出来，换一张试试。"
             }
@@ -466,15 +475,13 @@ struct ToolEditor: View {
                 try Task.checkCancellation()
                 let (image, surface) = try await Task.detached(priority: .userInitiated) {
                     let picture = try ToolFinish.decode(bytes)
-                    return (picture, try model.texture(picture))
+                    return (picture, try Wrap(picture, model: model))
                 }.value
                 try Task.checkCancellation()
                 changeFinish {
                     finish = ToolFinish(material: finish.material)
-                    replacedPhoto = true
                     photo = image
-                    photoTint = ToolFinish.tint(image)
-                    texture = surface
+                    wrap = surface
                 }
             } catch {
                 if !Task.isCancelled { problem = "这张图片读不出来，换一张试试。" }
@@ -484,9 +491,9 @@ struct ToolEditor: View {
 
     private func save() {
         guard let model, !reading, !saving, !leaving else { return }
-        guard finish != initial || (initialTexture != nil) != (photo != nil) || (photo != nil && replacedPhoto) else { leave(saved: true); return }
+        guard hasChanges else { leave(saved: true); return }
         saving = true
-        let pose = ToolModel.Pose(finish: finish, photo: texture)
+        let pose = ToolModel.Pose(finish: finish, photo: wrap?.texture)
         Task {
             do {
                 let still = try await ToolFinishStore.shared.save(model, pose: pose, photo: photo)
@@ -497,5 +504,22 @@ struct ToolEditor: View {
                 saving = false
             }
         }
+    }
+}
+
+/// A single presentation value drives the small slide and the fade. On a
+/// quick re-grab they reverse together, without changing the camera layout.
+private struct AdjustmentVisibility: ViewModifier, Animatable {
+    var amount: CGFloat
+    let reduced: Bool
+    var animatableData: CGFloat {
+        get { amount }
+        set { amount = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: reduced ? 0 : 6 * (1 - amount))
+            .opacity(amount)
     }
 }

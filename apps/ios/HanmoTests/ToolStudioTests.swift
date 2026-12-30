@@ -77,6 +77,34 @@ final class ToolStudioTests: XCTestCase {
         XCTAssertEqual(PatternAxis.position.reading(0.34), "+34%")
     }
 
+    func testCustomGlowIgnoresClearPaddingAndKeepsBlackVisible() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8,
+            bytesPerRow: 32, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let all = CGRect(x: 0, y: 0, width: 8, height: 8)
+        context.clear(all)
+        XCTAssertNil(ToolFinish.tint(try XCTUnwrap(context.makeImage())))
+        func sample() throws -> (CGFloat, CGFloat, CGFloat) {
+            let colour = try XCTUnwrap(ToolFinish.tint(try XCTUnwrap(context.makeImage())))
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+            XCTAssertTrue(UIColor(colour).getRed(&r, green: &g, blue: &b, alpha: nil))
+            return (r, g, b)
+        }
+        context.setFillColor(red: 0.2, green: 0.7, blue: 0.4, alpha: 0.5)
+        context.fill(CGRect(x: 2, y: 0, width: 4, height: 8))
+        let (r, g, b) = try sample()
+        XCTAssertEqual(r, 0.2, accuracy: 0.03)
+        XCTAssertEqual(g, 0.7, accuracy: 0.03)
+        XCTAssertEqual(b, 0.4, accuracy: 0.03)
+        context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        context.fill(all)
+        let (black, green, blue) = try sample()
+        XCTAssertEqual(black, 0.18, accuracy: 0.001)
+        XCTAssertEqual(black, green)
+        XCTAssertEqual(black, blue)
+        XCTAssertEqual(0.21 * ToolFinish.glowGain, 0.2205, accuracy: 1e-9)
+    }
+
     func testShelfShowsPartOfTheNextStoneOnlyWhenItOverflows() {
         for size in [CGSize(width: 320, height: 568), CGSize(width: 402, height: 778),
                      CGSize(width: 768, height: 1024), CGSize(width: 1194, height: 834)] {

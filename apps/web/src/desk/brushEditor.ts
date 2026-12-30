@@ -13,6 +13,11 @@ import { BrushShelf, shelfLayout } from './brushShelf';
 const dark: C = [0.055, 0.055, 0.055, 1];
 const light: C = [0.965, 0.965, 0.965, 1];
 const control: C = [0.145, 0.145, 0.145, 1];
+const glowGain = 1.05;
+const finishes = {
+  rosewood: [0.78, 0.32, 0.15], jade: [0.38, 0.79, 0.65],
+  lacquer: [0.32, 0.25, 0.17], silver: [0.71, 0.76, 0.82],
+};
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const tabs = ['材质', '贴图'];
 
@@ -30,7 +35,9 @@ function tone(source: HTMLCanvasElement): number[] | null {
     r += px[i] * a / 255; g += px[i + 1] * a / 255; b += px[i + 2] * a / 255;
     alpha += a;
   }
-  return alpha > 0 ? [r / alpha, g / alpha, b / alpha] : null;
+  if (!alpha) return null;
+  const lift = Math.max(0, 0.18 - Math.max(r, g, b) / alpha);
+  return [r / alpha + lift, g / alpha + lift, b / alpha + lift];
 }
 
 function action(ui: UI, key: string, x: number, y: number, label: string, run: () => void, w = 44, primary = false) {
@@ -205,7 +212,7 @@ class BrushDetail {
   private reading = true;
   private dirty = false;
   private changed = -Infinity;
-  private initial?: { finish: Finish; photo: HTMLCanvasElement | null };
+  private initial?: { finish: Finish; photo: HTMLCanvasElement | null; tint: number[] | null };
   private lastTap?: PEvent;
   ready = false;
   saving = false;
@@ -225,12 +232,10 @@ class BrushDetail {
   }
 
   glow(open: number) {
-    const ui = this.ui, { r, g, b } = this.kind.handle;
-    const hues = { original: [r, g, b], rosewood: [0.78, 0.32, 0.15], jade: [0.38, 0.79, 0.65],
-      lacquer: [0.32, 0.25, 0.17], silver: [0.71, 0.76, 0.82] };
-    const color = this.tint ?? hues[this.finish.material];
+    const ui = this.ui, { r, g, b } = this.kind.handle, { material } = this.finish;
+    const color = this.tint ?? (material === 'original' ? [r, g, b] : finishes[material]);
     const rgb = reducedMotion() ? color : color.map((v, i) => ui.spring('handle.tint.' + i, v, { stiffness: 580, damping: 46 }));
-    const shade = (weight: number): C => [rgb[0], rgb[1], rgb[2], weight * open];
+    const shade = (weight: number): C => [rgb[0], rgb[1], rgb[2], weight * glowGain * open];
     // Join the stops on a device pixel, with no seam between the two gradients.
     const w = ui.width, top = ui.height * 0.24, mid = Math.round(ui.height * 0.55 * ui.gfx.dpr) / ui.gfx.dpr;
     ui.rect('handle.glow.top', { x: 0, y: top, w, h: mid - top }, 0, { fill: shade(0), fill2: shade(0.045) });
@@ -243,9 +248,8 @@ class BrushDetail {
     this.model.beginBlend(this.finish);
   }
 
-  private setPhoto(image: HTMLCanvasElement | null) {
+  private setPhoto(image: HTMLCanvasElement | null, color = image ? tone(image) : null) {
     if (this.ready) this.changeFinish();
-    const color = image ? tone(image) : null;
     this.model!.photo(image);
     this.photo = image;
     this.tint = color;
@@ -261,7 +265,7 @@ class BrushDetail {
       if (this.closed) return;
       if (photo) this.setPhoto(photo);
       this.finish = finish;
-      this.initial = { finish: { ...finish }, photo };
+      this.initial = { finish: { ...finish }, photo, tint: this.tint };
     } catch (error) {
       console.warn('Brush not loaded', error);
       this.message = this.model ? '贴图读取失败，请重新选图' : '毛笔未能载入，请重新打开';
@@ -394,7 +398,7 @@ class BrushDetail {
     const usable = Math.max(0.12, (area.h - 196) / H);
     const lower = this.model?.minimum(usable) ?? 0.2;
     if (returning && this.dirty && this.initial && this.model) {
-      if (this.initial.photo !== this.photo) this.setPhoto(this.initial.photo);
+      if (this.initial.photo !== this.photo) this.setPhoto(this.initial.photo, this.initial.tint);
       else this.changeFinish();
       this.finish = this.initial.finish;
       this.dirty = false;
@@ -516,11 +520,14 @@ class BrushDetail {
     });
     const inspecting = this.turning || this.wheelEnd !== undefined;
     const visible = inspecting ? 0 : 1;
+    // Match the editor's non-bouncing spring. Changing direction preserves
+    // velocity. Keep both the slide and fade on this single clock.
+    const frequency = 2 * Math.PI / (inspecting ? 0.18 : 0.30);
     const opacity = reducedMotion() ? visible : ui.spring('handle.bar.opacity', visible,
-      inspecting ? { stiffness: 3600, damping: 120 } : { stiffness: 1520, damping: 78 });
+      { stiffness: frequency * frequency, damping: 2 * frequency });
     if (opacity <= 0) return;
     ui.pushFx({ opacity, hitTesting: !inspecting });
-    this.adjustments(cx, row, width);
+    this.adjustments(cx, row + 6 * (1 - opacity), width);
     ui.popFx();
   }
 
