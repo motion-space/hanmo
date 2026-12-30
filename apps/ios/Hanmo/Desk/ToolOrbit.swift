@@ -89,12 +89,25 @@ final class ToolOrbit {
 /// A pinch may straddle the stage and the controls. Only a lone finger
 /// beginning on the stage can orbit. A twist can also scale at the same time.
 struct TurnSurface: UIViewRepresentable {
+    @Binding var turning: Bool
     let began: () -> Void
     let turn: (CGPoint, CGFloat) -> Void
 
     final class Surface: UIView, UIGestureRecognizerDelegate {
         var began: (() -> Void)?
         var turn: ((CGPoint, CGFloat) -> Void)?
+        var activity: ((Bool) -> Void)?
+        private var start: CGPoint?
+
+        // A twist can continue as a one-finger orbit. Keep the same
+        // interaction alive until the last contact lifts, even while still.
+        private func finish(_ event: UIEvent?) {
+            guard event?.touches(for: self)?.contains(where: {
+                $0.phase == .stationary || $0.phase == .moved || $0.phase == .began
+            }) != true else { return }
+            start = nil
+            activity?(false)
+        }
 
         func gestureRecognizer(_ gesture: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -110,25 +123,40 @@ struct TurnSurface: UIViewRepresentable {
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             began?()
+            if (event?.touches(for: self)?.count ?? touches.count) > 1 {
+                start = nil
+                activity?(true)
+            } else {
+                start = touches.first?.location(in: self)
+            }
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard event?.allTouches?.count == 1, let touch = touches.first else { return }
             let p = touch.location(in: self), last = touch.previousLocation(in: self)
+            if let start, hypot(p.x - start.x, p.y - start.y) >= 2 {
+                self.start = nil
+                activity?(true)
+            }
             turn?(CGPoint(x: p.x - last.x, y: p.y - last.y), 0)
         }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { finish(event) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { finish(event) }
     }
 
     func makeUIView(context: Context) -> Surface {
         let surface = Surface()
         surface.isMultipleTouchEnabled = true
         let twist = UIRotationGestureRecognizer(target: surface, action: #selector(Surface.twist))
+        twist.cancelsTouchesInView = false
         twist.delegate = surface
         surface.addGestureRecognizer(twist)
         return surface
     }
 
     func updateUIView(_ view: Surface, context: Context) {
+        view.activity = { turning = $0 }
         view.began = began
         view.turn = turn
     }

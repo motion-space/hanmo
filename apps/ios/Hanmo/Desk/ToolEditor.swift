@@ -27,7 +27,9 @@ struct ToolEditor: View {
     @State private var photoTint: Color?
     @State private var texture: MTLTexture?
     @State private var orbit = ToolOrbit()
-    @GestureState private var pinch: CGFloat = 1
+    @GestureState private var pinch: CGFloat?
+    @State private var turning = false
+    private var inspecting: Bool { turning || pinch != nil }
     private var canInspect: Bool { started && !leaving && !reading && !saving }
     @State private var pickingPhoto = false
     @State private var options = false
@@ -120,7 +122,7 @@ struct ToolEditor: View {
         return DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .updating($pulling) { _, state, _ in state = true }
             .onChanged { drag in
-                guard canInspect, pinch == 1 else { return }
+                guard canInspect, !inspecting else { return }
                 orbit.stop()
                 progress = 1 - min(1, max(0, drag.translation.width / max(1, reach)))
             }
@@ -143,7 +145,7 @@ struct ToolEditor: View {
         let bottom = geo.safeAreaInsets.bottom + 136
         let usable = max(0.12, (fullHeight - top - bottom) / fullHeight)
         let lower = model?.minimum(usable) ?? 0.2
-        let zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * (canInspect ? pinch : 1)))
+        let zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * (canInspect ? pinch ?? 1 : 1)))
         let shown = orbit.camera.framed(zoom, usable: usable, center: (fullHeight + top - bottom) / (2 * fullHeight),
                                         width: (geo.size.width - 32) / fullHeight)
         let reveal: CGFloat = model == nil && problem != nil ? 1 : progress
@@ -217,7 +219,7 @@ struct ToolEditor: View {
                 guard canInspect, !pulling else { return }
                 orbit.camera.zoom = min(2, max(lower, max(lower, orbit.camera.zoom) * move.magnification))
             })
-        .onChanged(of: pinch != 1) { if $0 { orbit.stop() } }
+        .onChanged(of: pinch != nil) { if $0 { orbit.stop() } }
     }
 
     private func stage(_ model: ToolModel, _ cameraNow: ToolModel.Camera, lower: CGFloat) -> some View {
@@ -234,8 +236,8 @@ struct ToolEditor: View {
                 .offset(x: (origin.midX - region.midX) * (1 - amount))
                 .opacity(reduceMotion ? progress : 1)
                 .overlay {
-                    TurnSurface(began: orbit.stop) { delta, twist in
-                        guard canInspect, !pulling, pinch == 1 || twist != 0 else { return }
+                    TurnSurface(turning: $turning, began: orbit.stop) { delta, twist in
+                        guard canInspect, !pulling, pinch == nil || twist != 0 else { return }
                         orbit.camera.turn(dx: delta.x, dy: delta.y, twist: twist)
                     }
                 }
@@ -332,6 +334,11 @@ struct ToolEditor: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(control, in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 0.5))
+            // Keep the row mounted so the camera, tabs and draft stay put.
+            .opacity(inspecting ? 0 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: inspecting ? 0.10 : 0.16), value: inspecting)
+            .allowsHitTesting(!inspecting)
+            .accessibilityHidden(inspecting)
 
             HStack(spacing: 8) {
                 HStack(spacing: 0) {

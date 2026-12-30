@@ -214,6 +214,8 @@ class BrushDetail {
   private preview?: { tex: WebGLTexture; id: number; sig: string };
   private points = new Map<number, PEvent>();
   private pair?: { dx: number; dy: number; view: View };
+  private turning = false;
+  private wheelEnd?: number;
   private edge?: number;
   pull?: number;
   private releasePicker?: () => void;
@@ -274,7 +276,27 @@ class BrushDetail {
     this.closed = true;
     this.releasePicker?.();
     this.model?.dispose();
+    this.endInspection();
+  }
+
+  private endInspection() {
     this.points.clear();
+    this.turning = false;
+    this.edge = this.pull = this.pair = undefined;
+    window.clearTimeout(this.wheelEnd);
+    this.wheelEnd = undefined;
+  }
+
+  private wheel(delta: number, lower: number) {
+    if (delta === 0) return;
+    this.flight = undefined;
+    this.view.zoom = clamp(this.view.zoom * Math.exp(-delta * 0.002), lower, 2);
+    // Wheel and trackpad streams have no pointer-up. Wake once at rest.
+    window.clearTimeout(this.wheelEnd);
+    this.wheelEnd = window.setTimeout(() => {
+      this.wheelEnd = undefined;
+      this.ui.onInvalidate();
+    }, 120);
   }
 
   private async replace(file: File) {
@@ -302,7 +324,7 @@ class BrushDetail {
     if (!this.dirty) { this.back(); return; }
     this.saving = true;
     this.message = '';
-    this.points.clear();
+    this.endInspection();
     try {
       const picture = this.photo || this.finish.material !== 'original' ? this.model.picture(this.finish) : null;
       await saveFinish(this.kind.id, this.finish, this.photo, picture);
@@ -322,6 +344,7 @@ class BrushDetail {
     const prev = this.points.get(p.e.pointerId);
     if (!prev) return;
     this.points.set(p.e.pointerId, p);
+    if (this.points.size === 2 || Math.hypot(p.x - p.startX, p.y - p.startY) >= 2) this.turning = true;
     if (this.points.size === 2) {
       const [a, b] = this.points.values();
       const bx = b.x - a.x, by = b.y - a.y;
@@ -413,6 +436,7 @@ class BrushDetail {
       ui.op({ kind: 'texture', key: 'handle.mesh', rect, tex: this.preview.tex, texID: this.preview.id, style: { rotate: pose.roll } });
       const end = (p: PEvent, cancelled = false) => {
         if (this.points.delete(p.e.pointerId)) this.pair = undefined;
+        if (!this.points.size) this.turning = false;
         if (p.e.pointerId !== this.edge) return;
         const goBack = !cancelled && (this.pull ?? 1) < 0.55;
         this.edge = undefined;
@@ -450,7 +474,7 @@ class BrushDetail {
             this.lastTap = undefined;
           } else this.lastTap = p;
         },
-        onWheel: (e) => { this.flight = undefined; this.view.zoom = clamp(this.view.zoom * Math.exp(-e.deltaY * 0.002), lower, 2); },
+        onWheel: (e) => this.wheel(e.deltaY, lower),
       });
     }
     // The model never fades. The controls have their own shorter entrance.
@@ -473,7 +497,7 @@ class BrushDetail {
 
   private tools(cx: number, cy: number, width: number, lower: number) {
     const ui = this.ui, row = cy - 60, x = cx - width / 2;
-    ui.region({ id: 'handle.controls', x, y: row - 26, w: width, h: 108, onWheel: () => true });
+    ui.region({ id: 'handle.controls', x, y: cy - 26, w: width, h: 52, onWheel: () => true });
     const tabWidth = width - 117;
     ui.rect('handle.tabs', { x, y: cy - 26, w: tabWidth, h: 52 }, 26, { fill: control });
     const step = (tabWidth - 8) / tabs.length;
@@ -490,8 +514,21 @@ class BrushDetail {
         alpha(light, i === this.tab || ui.hover === id ? 1 : 0.62), { align: 'center' });
       ui.region({ id, x: left, y: cy - 22, w: step, h: 44, cursor: 'pointer', onClick: () => { this.tab = i; } });
     });
+    const inspecting = this.turning || this.wheelEnd !== undefined;
+    const visible = inspecting ? 0 : 1;
+    const opacity = reducedMotion() ? visible : ui.spring('handle.bar.opacity', visible,
+      inspecting ? { stiffness: 3600, damping: 120 } : { stiffness: 1520, damping: 78 });
+    if (opacity <= 0) return;
+    ui.pushFx({ opacity, hitTesting: !inspecting });
+    this.adjustments(cx, row, width);
+    ui.popFx();
+  }
+
+  private adjustments(cx: number, row: number, width: number) {
+    const ui = this.ui, x = cx - width / 2;
     const f = this.finish;
     const bar = this.tab === 0 ? 252 : width;
+    ui.region({ id: 'handle.adjustments', x: cx - bar / 2, y: row - 26, w: bar, h: 52, onWheel: () => true });
     ui.rect('handle.bar', { x: cx - bar / 2, y: row - 26, w: bar, h: 52 }, 26, { fill: control, stroke: alpha(light, 0.09), strokeWidth: 0.5 });
     if (this.tab === 0) {
       materials.forEach((material, i) => {
@@ -506,7 +543,7 @@ class BrushDetail {
       });
     } else {
       const pick = () => {
-        this.points.clear();
+        this.endInspection();
         this.releasePicker = pickImage((file) => void this.replace(file));
       };
       if (!this.photo) {
