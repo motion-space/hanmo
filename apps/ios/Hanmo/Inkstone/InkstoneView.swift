@@ -193,6 +193,8 @@ final class DeskMotion {
     var writing = false {
         didSet { if !writing { quietUntil = CACurrentMediaTime() + 0.4 } }
     }
+    /// A seal is being pressed onto the paper.
+    var sealing = false
     /// How many vessels currently have a brush touching them, so hand pressure does not wake the other.
     private var stirringCount = 0
     func setStirring(_ on: Bool) {
@@ -255,7 +257,7 @@ final class DeskMotion {
             }
             return
         }
-        manager.deviceMotionUpdateInterval = interval
+        syncInterval()
         start()
     }
 
@@ -265,13 +267,21 @@ final class DeskMotion {
         if sheets.count == 0 {
             fakeTurn?.invalidate()
             fakeTurn = nil
-            manager.deviceMotionUpdateInterval = interval
+            turning = false
+            syncInterval()
         }
         stopIfUnused()
     }
 
-    /// Reflections run over the gold fast; the liquid is slow and gets by on half as often.
-    private var interval: TimeInterval { sheets.count > 0 ? 1.0 / 60.0 : 1.0 / 30.0 }
+    /// 60Hz only while the device is actively turning over gold; 30Hz at rest or for vessels alone.
+    private var interval: TimeInterval { sheets.count > 0 && turning ? 1.0 / 60.0 : 1.0 / 30.0 }
+
+    private func syncInterval() {
+        let want = interval
+        if manager.deviceMotionUpdateInterval != want {
+            manager.deviceMotionUpdateInterval = want
+        }
+    }
 
     private func start() {
         guard !manager.isDeviceMotionActive, startWork == nil, manager.isDeviceMotionAvailable,
@@ -321,18 +331,22 @@ final class DeskMotion {
         feed(attitude: Self.toScreen(sheet) * attitude)
     }
 
+    private static let screenTurns: [simd_quatf] = [
+        simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+        simd_quatf(angle: .pi / 2, axis: SIMD3(0, 0, 1)),
+        simd_quatf(angle: .pi, axis: SIMD3(0, 0, 1)),
+        simd_quatf(angle: -.pi / 2, axis: SIMD3(0, 0, 1)),
+    ]
+
     /// From the device's axes into those of the screen as it is turned (x right, y up).
     private static func toScreen(_ view: UIView) -> simd_quatf {
-        let quarters: Float
-        if CMMotionManager.followsScreen { quarters = 0 } else {
-            switch view.window?.windowScene?.interfaceOrientation {
-            case .portraitUpsideDown: quarters = 2
-            case .landscapeRight: quarters = 1
-            case .landscapeLeft: quarters = -1
-            default: quarters = 0
-            }
+        if CMMotionManager.followsScreen { return screenTurns[0] }
+        switch view.window?.windowScene?.interfaceOrientation {
+        case .landscapeRight: return screenTurns[1]
+        case .portraitUpsideDown: return screenTurns[2]
+        case .landscapeLeft: return screenTurns[3]
+        default: return screenTurns[0]
         }
-        return simd_quatf(angle: quarters * .pi / 2, axis: SIMD3(0, 0, 1))
     }
 
     // MARK: The gold
@@ -349,6 +363,16 @@ final class DeskMotion {
     private static func angle(_ q: simd_quatf) -> Float { 2 * atan2(simd_length(q.imag), abs(q.real)) }
 
     private func feed(attitude now: simd_quatf) {
+        if writing || sealing {
+            // Hold the reflection steady under the hand and keep `restTurn` tracking the device so
+            // lifting the hand resumes smoothly without jumping.
+            restTurn = (turn * now).normalized
+            if turning {
+                turning = false
+                syncInterval()
+            }
+            return
+        }
         let still = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         var away = (restTurn ?? now) * now.inverse
         var far = Self.angle(away)
@@ -358,13 +382,16 @@ final class DeskMotion {
             far = 0
         }
         if far > Self.furthest { away = simd_slerp(still, away, Self.furthest / far) }
+
+        // A hand is never quite still: small tremors neither wake the sheet nor keep it awake.
+        // Check motion before the slow rest-drift so drift alone never keeps `turning` alive.
+        let left = Self.angle(away * turn.inverse)
+        let wasTurning = turning
+        if left > 0.006 { turning = true } else if left < 0.002 { turning = false }
+        if turning != wasTurning { syncInterval() }
         // While it is on the move the rest also comes after it, too slowly to be seen.
         if turning { away = simd_slerp(still, away, 0.9992) }
         restTurn = (away * now).normalized
-
-        // A hand is never quite still: small tremors neither wake the sheet nor keep it awake.
-        let left = Self.angle(away * turn.inverse)
-        if left > 0.004 { turning = true } else if left < 0.001 { turning = false }
         guard turning else { return }
         turn = simd_slerp(turn, away, 0.5).normalized
         // Into the sheet's axes, whose y runs down: a mirror image, in which turns go the other way.

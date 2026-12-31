@@ -584,9 +584,12 @@ static float3 goldColor(texture2d<float> fine, texture2d<float> stroke, sampler 
     // Added as light is, and rolled off short of white.
     c = 1.0 - (1.0 - c) * exp(-1.25 * lit);
     // Still wet, it has a skin of water that mirrors the lamp itself.
-    float3 nw = turned(normalize(float3(-relief * 0.8 - folds * 0.8, 1.0)), turn);
-    float3 h = normalize(float3(GOLD_LIGHT * 0.75, 0.66) + float3(0.0, 0.0, 1.0));
-    return c + wetness * 0.45 * pow(saturate(dot(nw, h)), 70.0);
+    if (wetness > 0.0) {
+        float3 nw = turned(normalize(float3(-relief * 0.8 - folds * 0.8, 1.0)), turn);
+        float3 h = normalize(float3(GOLD_LIGHT * 0.75, 0.66) + float3(0.0, 0.0, 1.0));
+        c += wetness * 0.45 * pow(saturate(dot(nw, h)), 70.0);
+    }
+    return c;
 }
 
 // 白墨: shell white, matt, lit only where its edges and the tracks of the hairs stand up.

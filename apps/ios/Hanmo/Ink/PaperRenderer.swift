@@ -300,11 +300,49 @@ final class PaperRenderer {
     /// What there may be on the sheet, and what the stroke not yet folded in is of (one at most).
     private var films: Films = []
     private var strokeFilm: Films = []
-    /// Where there may be gold on the sheet, in its pixels; nil when there is none.
-    var goldBox: Box? {
-        guard films.contains(.gold), let b = fineBox.map({ Self.union(fineContent, $0) }) ?? fineContent else { return nil }
-        return (Int(Float(b.x0) / fineScale), Int(Float(b.y0) / fineScale),
-                Int((Float(b.x1) / fineScale).rounded(.up)), Int((Float(b.y1) / fineScale).rounded(.up)))
+    /// Which simulation tiles may hold 泥金 gold, so tilting repaints only them.
+    private var goldTiles: [Bool] = []
+    private var stepHadGoldTiles: [Bool] = []
+    /// Whether there is any 泥金 gold on the sheet.
+    var hasGold: Bool { films.contains(.gold) }
+    /// Simulation-space rectangles covering every tile that may hold gold, coalesced into 2D runs.
+    var goldRects: [Box] {
+        guard films.contains(.gold), tilesX > 0, goldTiles.count == tilesX * tilesY else { return [] }
+        var pending = goldTiles
+        if strokeFilm == .gold, let fb = fineBox {
+            markTiles(&pending, fineBox: fb)
+        }
+        var rects: [Box] = []
+        for i in pending.indices where pending[i] {
+            let x = i % tilesX, y = i / tilesX
+            var xEnd = x + 1, yEnd = y + 1
+            while xEnd < tilesX, pending[y * tilesX + xEnd] { xEnd += 1 }
+            while yEnd < tilesY, (x..<xEnd).allSatisfy({ pending[yEnd * tilesX + $0] }) {
+                yEnd += 1
+            }
+            for row in y..<yEnd {
+                for col in x..<xEnd { pending[row * tilesX + col] = false }
+            }
+            rects.append((x * tileSize, y * tileSize, min(width, xEnd * tileSize), min(height, yEnd * tileSize)))
+        }
+        return rects
+    }
+
+    private func markTiles(_ tiles: inout [Bool], simBox box: Box) {
+        guard tilesX > 0, tiles.count == tilesX * tilesY, box.x1 > box.x0, box.y1 > box.y0 else { return }
+        let tx0 = max(0, box.x0 / tileSize), ty0 = max(0, box.y0 / tileSize)
+        let tx1 = min(tilesX - 1, (box.x1 - 1) / tileSize), ty1 = min(tilesY - 1, (box.y1 - 1) / tileSize)
+        guard tx1 >= tx0, ty1 >= ty0 else { return }
+        for ty in ty0...ty1 {
+            for tx in tx0...tx1 { tiles[ty * tilesX + tx] = true }
+        }
+    }
+
+    private func markTiles(_ tiles: inout [Bool], fineBox fb: Box) {
+        let s = max(fineScale, 1e-4)
+        let sim: Box = (Int(Float(fb.x0) / s), Int(Float(fb.y0) / s),
+                        Int((Float(fb.x1) / s).rounded(.up)), Int((Float(fb.y1) / s).rounded(.up)))
+        markTiles(&tiles, simBox: sim)
     }
 
     /// What one history step puts back: the sheet as it was, inside the area the step touched.
@@ -313,6 +351,7 @@ final class PaperRenderer {
         var wet: MTLTexture, dry: MTLTexture
         var finePatches: [FinePatch] = []
         var films: Films = []
+        var goldTiles: [Bool] = []
         /// The caller's name for the step, handed back when it is undone or redone.
         var tag = 0
         var bytes: Int {
@@ -569,6 +608,8 @@ final class PaperRenderer {
         tileCarry = Array(repeating: 0, count: tileUntil.count)
         tileStroke = Array(repeating: -1, count: tileUntil.count)
         baseDirtyTiles = Array(repeating: true, count: tileUntil.count)
+        goldTiles = Array(repeating: false, count: tileUntil.count)
+        stepHadGoldTiles = []
         inkGroups = newInkGroups
         liveCount = 0
         simClock = 0
@@ -718,6 +759,7 @@ final class PaperRenderer {
         cb.commit()
         cb.waitUntilCompleted()
         baseDirtyTiles = Array(repeating: true, count: tileUntil.count)
+        goldTiles = Array(repeating: false, count: tileUntil.count)
         for i in tileUntil.indices { tileUntil[i] = 0 }
         liveCount = 0
         simClock = 0
@@ -926,7 +968,7 @@ final class PaperRenderer {
                let wetSnap = snapshot(blit, of: base.wet, box),
                let drySnap = snapshot(blit, of: base.dry, box) {
                 var e = UndoEntry(x: box.x0, y: box.y0, w: box.x1 - box.x0, h: box.y1 - box.y0,
-                                  wet: wetSnap, dry: drySnap, films: stepHadFilms, tag: stepTag)
+                                  wet: wetSnap, dry: drySnap, films: stepHadFilms, goldTiles: stepHadGoldTiles, tag: stepTag)
                 var fineOK = true
                 if !pendingFine.isEmpty {
                     e.finePatches = pendingFine
@@ -944,6 +986,7 @@ final class PaperRenderer {
         if let fb = fineBox, let fine, let fineStroke {
             var sign = foldSign
             if !strokeFilm.isEmpty { encodeCover(into: cb, under: fineStroke, fine: fine, fb) }
+            if strokeFilm == .gold { markTiles(&goldTiles, fineBox: fb) }
             strokeFilm = []
             let rp = MTLRenderPassDescriptor()
             rp.colorAttachments[0].texture = fine
@@ -1060,6 +1103,7 @@ final class PaperRenderer {
         stepOpen = true
         stepTag = tag
         stepHadFilms = films
+        stepHadGoldTiles = goldTiles
         stepBox = wholeSheet ? (0, 0, width, height) : nil
     }
 
@@ -1095,6 +1139,7 @@ final class PaperRenderer {
         fineBox = nil
         strokeFilm = []
         films = stepHadFilms
+        if stepHadGoldTiles.count == tileUntil.count { goldTiles = stepHadGoldTiles }
         stepOpen = false
         stepBox = nil
     }
@@ -1148,8 +1193,9 @@ final class PaperRenderer {
         blit.endEncoding()
         cb.commit()
         let inverse = UndoEntry(x: entry.x, y: entry.y, w: entry.w, h: entry.h,
-                                wet: wetSnap, dry: drySnap, finePatches: invPatches, films: films, tag: entry.tag)
+                                wet: wetSnap, dry: drySnap, finePatches: invPatches, films: films, goldTiles: goldTiles, tag: entry.tag)
         films = entry.films
+        if entry.goldTiles.count == tileUntil.count { goldTiles = entry.goldTiles }
         // The restored area may still have been wet.
         markLive(box, until: simAge + dryingTime)
         return inverse
@@ -1325,6 +1371,7 @@ final class PaperRenderer {
             if !film.isEmpty, let sealFilmPSO {
                 if let enc = cb.makeRenderCommandEncoder(descriptor: rp) { draw(enc, sealFilmPSO, fb, scale: fineScale) }
                 films.formUnion(film)
+                if film.contains(.gold) { markTiles(&goldTiles, simBox: box) }
             }
             fineContent = Self.union(fineContent, fb)
         }
@@ -1853,6 +1900,10 @@ final class PaperRenderer {
             let pixels = raw.baseAddress! + headerBytes
             let scan = Self.analyzeFineAlpha(pixels, count: w * h)
             films = scan.hasGold ? .gold : []
+            goldTiles = Array(repeating: false, count: tileUntil.count)
+            if scan.hasGold {
+                markGoldTiles(from: pixels, rect: (x, y, x + w, y + h), fullSize: (fullW, fullH))
+            }
             if header[0] == Self.fineMagicWhite {
                 if scan.hasPositiveAlpha { films.insert(.white) }
             } else {
@@ -1923,6 +1974,49 @@ final class PaperRenderer {
             }
         }
         return (foundGold, foundPositive)
+    }
+
+    /// Marks simulation tiles that contain at least one 泥金 gold pixel (`alpha < 0`), breaking out
+    /// of each tile on the first hit. Only called when loading a work that actually has gold.
+    private func markGoldTiles(from pixels: UnsafeRawPointer, rect: Box, fullSize: (Int, Int)) {
+        guard tilesX > 0, goldTiles.count == tilesX * tilesY, fullSize.0 > 0, fullSize.1 > 0 else { return }
+        let w = rect.x1 - rect.x0, h = rect.y1 - rect.y0
+        guard w > 0, h > 0 else { return }
+        let sx = Double(width) / Double(fullSize.0), sy = Double(height) / Double(fullSize.1)
+        let tx0 = max(0, Int(Double(rect.x0) * sx) / tileSize)
+        let ty0 = max(0, Int(Double(rect.y0) * sy) / tileSize)
+        let tx1 = min(tilesX - 1, max(0, Int((Double(rect.x1) * sx).rounded(.up)) - 1) / tileSize)
+        let ty1 = min(tilesY - 1, max(0, Int((Double(rect.y1) * sy).rounded(.up)) - 1) / tileSize)
+        guard tx1 >= tx0, ty1 >= ty0 else { return }
+        let alpha = pixels + 6
+        let aligned = Int(bitPattern: alpha) % MemoryLayout<UInt16>.alignment == 0
+        let halves = aligned ? alpha.assumingMemoryBound(to: UInt16.self) : nil
+        for ty in ty0...ty1 {
+            let py0 = max(0, Int(Double(ty * tileSize) / sy) - rect.y0)
+            let py1 = min(h, Int((Double((ty + 1) * tileSize) / sy).rounded(.up)) - rect.y0)
+            guard py1 > py0 else { continue }
+            for tx in tx0...tx1 {
+                let px0 = max(0, Int(Double(tx * tileSize) / sx) - rect.x0)
+                let px1 = min(w, Int((Double((tx + 1) * tileSize) / sx).rounded(.up)) - rect.x0)
+                guard px1 > px0 else { continue }
+                var found = false
+                for py in py0..<py1 where !found {
+                    let row = py &* w
+                    if let halves {
+                        for px in px0..<px1 {
+                            if halves[(row &+ px) &* 4] > 0x8000 { found = true; break }
+                        }
+                    } else {
+                        for px in px0..<px1 {
+                            if alpha.loadUnaligned(fromByteOffset: (row &+ px) &* 8, as: UInt16.self) > 0x8000 {
+                                found = true; break
+                            }
+                        }
+                    }
+                }
+                if found { goldTiles[ty * tilesX + tx] = true }
+            }
+        }
     }
 
     /// Files from before there was gold hold the strokes' cover, above zero, where gold now goes.

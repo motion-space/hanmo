@@ -288,7 +288,9 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     /// How long a press takes to show in the patch: where the hand was this long before it
     /// did is where it stood to press.
     private static let pressTook: TimeInterval = 0.12
-    private var sealJob: SealJob?
+    private var sealJob: SealJob? {
+        didSet { DeskMotion.shared.sealing = sealJob != nil }
+    }
     /// What the seal would leave, faint, where it is held; and the top of the stone as it comes down.
     private let sealGhost = CALayer()
     private let sealStone = CALayer()
@@ -1610,12 +1612,21 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     /// The device's motion is followed only while there is gold in sight to show it.
     private func followLight() {
-        if window != nil, !lightPaused, renderer?.goldBox != nil {
+        if window != nil, !lightPaused, renderer?.hasGold == true {
             DeskMotion.shared.attach(self)
+            // Coming back after resetting to rest while hidden: repaint once so the cache matches.
+            if turnMoved, isPaused {
+                preferredFramesPerSecond = 60
+                lastFrame = 0
+                isPaused = false
+            }
         } else {
             DeskMotion.shared.detach(self)
-            // Whatever is drawn next is lit as at rest.
-            if turn.w != 1 { setTurn(SIMD4(0, 0, 0, 1)) }
+            // Whatever is drawn next is lit as at rest, without waking a hidden or goldless view.
+            if turn.w != 1 {
+                turn = SIMD4(0, 0, 0, 1)
+                if renderer?.hasGold == true { turnMoved = true }
+            }
         }
     }
 
@@ -1707,7 +1718,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             }
             boxes += renderer.retiredRects
             boxes += rubbedBoxes
-            if turnMoved, let gold = renderer.goldBox { boxes.append(gold) }
+            if turnMoved { boxes += renderer.goldRects }
             // Drying is slow to the eye: 15 to 20 times a second is plenty.
             if frameCount % (preferredFramesPerSecond > 60 ? 6 : 2) == 0, !Perf.noDamp { boxes += renderer.wetRects }
             if renderer.hover != drawnHover {
@@ -1736,10 +1747,28 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         }
         rubbedBoxes.removeAll(keepingCapacity: true)
         let sx = rect.z / Float(renderer.width), sy = rect.w / Float(renderer.height)
-        let scissors: [MTLScissorRect] = boxes.compactMap { b in
+        var scissors: [MTLScissorRect] = boxes.compactMap { b in
             let x0 = max(0, Int((rect.x + Float(b.x0) * sx).rounded(.down)) - 2), y0 = max(0, Int((rect.y + Float(b.y0) * sy).rounded(.down)) - 2)
             let x1 = min(dw, Int((rect.x + Float(b.x1) * sx).rounded(.up)) + 2), y1 = min(dh, Int((rect.y + Float(b.y1) * sy).rounded(.up)) + 2)
             return x1 > x0 && y1 > y0 ? MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
+        }
+        if scissors.count > 1 {
+            // Drop any rect wholly covered by another so overlapping wet and gold areas are not shaded twice.
+            var kept: [MTLScissorRect] = []
+            kept.reserveCapacity(scissors.count)
+            for (i, a) in scissors.enumerated() {
+                let ax1 = a.x + a.width, ay1 = a.y + a.height
+                let covered = scissors.enumerated().contains { j, b in
+                    if i == j { return false }
+                    let bx1 = b.x + b.width, by1 = b.y + b.height
+                    if b.x <= a.x && b.y <= a.y && bx1 >= ax1 && by1 >= ay1 {
+                        return (b.x < a.x || b.y < a.y || bx1 > ax1 || by1 > ay1) || j < i
+                    }
+                    return false
+                }
+                if !covered { kept.append(a) }
+            }
+            scissors = kept
         }
         // Nothing on screen changed: the simulation still moves on, but there is no picture to
         // draw or present, and what is on screen stays.
