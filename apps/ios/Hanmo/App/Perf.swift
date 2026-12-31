@@ -12,6 +12,8 @@ final class Perf {
     static let awake = ProcessInfo.processInfo.arguments.contains("-perfAwake")
     // A jolt every few seconds in place of the motion sensors, which the simulator lacks.
     static let sway = ProcessInfo.processInfo.arguments.contains("-perfSway")
+    // The device turned slowly round and round, likewise, for the gold to mirror the lights by.
+    static let tilt = ProcessInfo.processInfo.arguments.contains("-perfTilt")
     // Switches for what the system's compositor has to do with the canvas: plain fills in place
     // of glass and materials over it, and a canvas layer nothing shows through.
     static let noGlass = ProcessInfo.processInfo.arguments.contains("-perfNoGlass")

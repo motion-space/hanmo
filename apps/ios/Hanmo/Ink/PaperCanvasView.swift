@@ -152,10 +152,14 @@ struct PaperCanvas: UIViewRepresentable {
         view.controller = controller
         controller.view = view
         view.restInsets = insets
+        view.lightPaused = context.environment.vesselPaused
         return view
     }
 
-    func updateUIView(_ view: PaperCanvasView, context: Context) { view.restInsets = insets }
+    func updateUIView(_ view: PaperCanvasView, context: Context) {
+        view.restInsets = insets
+        view.lightPaused = context.environment.vesselPaused
+    }
 }
 
 /// Reuses the single 3D seal scene (`SCNView`) between desk sessions so opening a work does not
@@ -222,6 +226,15 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     /// The finished picture, kept between frames so that only what changed is drawn again.
     private var cache: MTLTexture?
     private var needsFull = true
+    /// How the sheet is turned under the lights its gold mirrors, as it was last drawn, and
+    /// whether that has changed since. Held still while a hand is on the sheet.
+    private var turn = SIMD4<Float>(0, 0, 0, 1)
+    private var turnMoved = false
+    private var turnedAt: CFTimeInterval = 0
+    /// Under another page: the device's motion is not followed.
+    var lightPaused = false {
+        didSet { if lightPaused != oldValue { followLight() } }
+    }
     private var drawnHover = SIMD4<Float>(repeating: 0)
     private var frameCount = 0
     private var rubber: Rubber?
@@ -854,6 +867,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        followLight()
         if let window {
             // Back from under a full-screen cover (the playback) with the seal still in the hand:
             // the stone was given up on the way out, and nothing asks for it again.
@@ -1594,6 +1608,31 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         }
     }
 
+    /// The device's motion is followed only while there is gold in sight to show it.
+    private func followLight() {
+        if window != nil, !lightPaused, renderer?.goldBox != nil {
+            DeskMotion.shared.attach(self)
+        } else {
+            DeskMotion.shared.detach(self)
+            // Whatever is drawn next is lit as at rest.
+            if turn.w != 1 { setTurn(SIMD4(0, 0, 0, 1)) }
+        }
+    }
+
+    /// The device has been turned: only the gold is drawn again, at a rate of its own.
+    func setTurn(_ new: SIMD4<Float>) {
+        guard drawingTouch == nil, sealJob == nil, let renderer, renderer.width > 0 else { return }
+        turn = new
+        turnMoved = true
+        turnedAt = CACurrentMediaTime()
+        lastActivity = turnedAt
+        if isPaused {
+            preferredFramesPerSecond = 60
+            lastFrame = 0
+            isPaused = false
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         wake()
@@ -1668,6 +1707,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             }
             boxes += renderer.retiredRects
             boxes += rubbedBoxes
+            if turnMoved, let gold = renderer.goldBox { boxes.append(gold) }
             // Drying is slow to the eye: 15 to 20 times a second is plenty.
             if frameCount % (preferredFramesPerSecond > 60 ? 6 : 2) == 0, !Perf.noDamp { boxes += renderer.wetRects }
             if renderer.hover != drawnHover {
@@ -1678,6 +1718,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
                 }
             }
         }
+        turnMoved = false
         drawnHover = renderer.hover
         if let effect {
             // Where the ink changed, the effect looks again at what it lies on. Wet ink creeps,
@@ -1712,7 +1753,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             cp.colorAttachments[0].texture = cache
             cp.colorAttachments[0].loadAction = needsFull ? .dontCare : .load
             cp.colorAttachments[0].storeAction = .store
-            renderer.encodeComposite(into: cb, pass: cp, rect: rect, shadow: true, scissors: needsFull ? nil : scissors)
+            renderer.encodeComposite(into: cb, pass: cp, rect: rect, shadow: true, turn: turn, scissors: needsFull ? nil : scissors)
         }
         needsFull = false
         let asked = CACurrentMediaTime()
@@ -1731,6 +1772,8 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         }
         Perf.track("paper", cb)
         cb.commit()
+        // Gold may just have come on to the sheet, or gone from it.
+        followLight()
 
         // Stop the display link once the ink has dried and nothing is moving.
         if engine.isActive || renderer.isWet { lastActivity = now }
@@ -1741,6 +1784,7 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             lastActivity = now
             rate = max(rate, pace)
         }
+        if now - turnedAt < 0.2 { rate = max(rate, 60) }
         if preferredFramesPerSecond != rate { preferredFramesPerSecond = rate }
         if now - lastActivity > 0.4, !Perf.awake { isPaused = true }
     }

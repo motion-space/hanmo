@@ -177,11 +177,13 @@ private final class InkstoneShared {
     }
 }
 
-/// The device being shaken or tipped, for the liquid in the vessels to slosh with.
+/// The device being shaken or tipped, for the liquid in the vessels to slosh with, and turned
+/// about, for the gold on the sheet to mirror the lights of the room by.
 ///
-/// One feed of device motion (gyroscope and accelerometer fused) serves every vessel. Only
-/// changes count: a device lying still, or held steadily at any angle, reads as zero, and the
-/// vessels are woken only when the jolt clears a threshold, so they sleep as before otherwise.
+/// One feed of device motion (gyroscope and accelerometer fused) serves them all. For the
+/// vessels only changes count: a device lying still, or held steadily at any angle, reads as
+/// zero, and they are woken only when the jolt clears a threshold, so they sleep as before
+/// otherwise. The gold is told only while the device is really being turned.
 final class DeskMotion {
     static let shared = DeskMotion()
 
@@ -200,11 +202,15 @@ final class DeskMotion {
 
     private let manager = CMMotionManager()
     private let vessels = NSHashTable<InkstoneView>.weakObjects()
+    private let sheets = NSHashTable<PaperCanvasView>.weakObjects()
     private var rest = SIMD2<Float>()
     private var primed = false
     private var quietUntil: CFTimeInterval = 0
     private var fake: Timer?
+    private var fakeTurn: Timer?
     private var startWork: DispatchWorkItem?
+
+    // MARK: Who follows it
 
     func attach(_ vessel: InkstoneView) {
         vessels.add(vessel)
@@ -219,6 +225,55 @@ final class DeskMotion {
             }
             return
         }
+        start()
+    }
+
+    func detach(_ vessel: InkstoneView) {
+        vessels.remove(vessel)
+        if vessels.count == 0 {
+            fake?.invalidate()
+            fake = nil
+            sway = .zero
+        }
+        stopIfUnused()
+    }
+
+    func attach(_ sheet: PaperCanvasView) {
+        guard !sheets.contains(sheet) else { return }
+        sheets.add(sheet)
+        // However the device is held now is how the gold is seen at rest.
+        restTurn = nil
+        turn = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        turning = false
+        if Perf.tilt {
+            guard fakeTurn == nil else { return }
+            let began = CACurrentMediaTime()
+            fakeTurn = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                let t = CACurrentMediaTime() - began, far = 0.4 * min(1, t / 2)
+                let about = SIMD3<Float>(Float(sin(t * .pi / 4)), Float(cos(t * .pi / 4)), 0)
+                self?.feed(attitude: simd_quatf(angle: Float(far), axis: about))
+            }
+            return
+        }
+        manager.deviceMotionUpdateInterval = interval
+        start()
+    }
+
+    func detach(_ sheet: PaperCanvasView) {
+        guard sheets.contains(sheet) else { return }
+        sheets.remove(sheet)
+        if sheets.count == 0 {
+            fakeTurn?.invalidate()
+            fakeTurn = nil
+            manager.deviceMotionUpdateInterval = interval
+        }
+        stopIfUnused()
+    }
+
+    /// Reflections run over the gold fast; the liquid is slow and gets by on half as often.
+    private var interval: TimeInterval { sheets.count > 0 ? 1.0 / 60.0 : 1.0 / 30.0 }
+
+    private func start() {
         guard !manager.isDeviceMotionActive, startWork == nil, manager.isDeviceMotionAvailable,
               !UIAccessibility.isReduceMotionEnabled else { return }
         // Starting CoreMotion talks synchronously to the sensor daemon; defer past the desk's
@@ -226,32 +281,98 @@ final class DeskMotion {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.startWork = nil
-            guard self.vessels.count > 0, !self.manager.isDeviceMotionActive,
+            guard self.vessels.count + self.sheets.count > 0, !self.manager.isDeviceMotionActive,
                   !UIAccessibility.isReduceMotionEnabled else { return }
             self.primed = false
-            self.manager.deviceMotionUpdateInterval = 1.0 / 30.0
+            self.restTurn = nil
+            self.manager.deviceMotionUpdateInterval = self.interval
             self.manager.followScreen()
             self.manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
                 guard let motion else { return }
-                self?.feed(SIMD2(Float(motion.gravity.x - motion.userAcceleration.x),
-                                 Float(motion.gravity.y - motion.userAcceleration.y)))
+                self?.receive(motion)
             }
         }
         startWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
-    func detach(_ vessel: InkstoneView) {
-        vessels.remove(vessel)
-        if vessels.count == 0 {
-            startWork?.cancel()
-            startWork = nil
-            manager.stopDeviceMotionUpdates()
-            fake?.invalidate()
-            fake = nil
-            sway = .zero
-        }
+    private func stopIfUnused() {
+        guard vessels.count == 0, sheets.count == 0 else { return }
+        startWork?.cancel()
+        startWork = nil
+        manager.stopDeviceMotionUpdates()
     }
+
+    private var swayFedAt: TimeInterval = 0
+
+    private func receive(_ motion: CMDeviceMotion) {
+        // The sway settles by so much a sample, 30 of them a second.
+        if vessels.count > 0, motion.timestamp - swayFedAt > 1.0 / 45.0 {
+            swayFedAt = motion.timestamp
+            feed(SIMD2(Float(motion.gravity.x - motion.userAcceleration.x),
+                       Float(motion.gravity.y - motion.userAcceleration.y)))
+        }
+        guard let sheet = sheets.anyObject else { return }
+        // It takes what is fixed in the room into the device's axes.
+        let m = motion.attitude.rotationMatrix
+        let attitude = simd_quatf(simd_float3x3(rows: [SIMD3(Float(m.m11), Float(m.m12), Float(m.m13)),
+                                                       SIMD3(Float(m.m21), Float(m.m22), Float(m.m23)),
+                                                       SIMD3(Float(m.m31), Float(m.m32), Float(m.m33))]))
+        feed(attitude: Self.toScreen(sheet) * attitude)
+    }
+
+    /// From the device's axes into those of the screen as it is turned (x right, y up).
+    private static func toScreen(_ view: UIView) -> simd_quatf {
+        let quarters: Float
+        if CMMotionManager.followsScreen { quarters = 0 } else {
+            switch view.window?.windowScene?.interfaceOrientation {
+            case .portraitUpsideDown: quarters = 2
+            case .landscapeRight: quarters = 1
+            case .landscapeLeft: quarters = -1
+            default: quarters = 0
+            }
+        }
+        return simd_quatf(angle: quarters * .pi / 2, axis: SIMD3(0, 0, 1))
+    }
+
+    // MARK: The gold
+
+    /// The attitude the gold is seen at rest in.
+    private var restTurn: simd_quatf?
+    /// How far the screen is turned from it, smoothed, as the gold was last told.
+    private var turn = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    private var turning = false
+    /// The furthest it counts as turned, about 35°. Past that the rest comes along, so lying down
+    /// or turning round with the device does not leave the gold dark for good.
+    private static let furthest: Float = 0.6
+
+    private static func angle(_ q: simd_quatf) -> Float { 2 * atan2(simd_length(q.imag), abs(q.real)) }
+
+    private func feed(attitude now: simd_quatf) {
+        let still = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        var away = (restTurn ?? now) * now.inverse
+        var far = Self.angle(away)
+        // The screen itself was turned over to another side, not tipped by hand.
+        if far > Self.furthest + 0.8 {
+            away = still
+            far = 0
+        }
+        if far > Self.furthest { away = simd_slerp(still, away, Self.furthest / far) }
+        // While it is on the move the rest also comes after it, too slowly to be seen.
+        if turning { away = simd_slerp(still, away, 0.9992) }
+        restTurn = (away * now).normalized
+
+        // A hand is never quite still: small tremors neither wake the sheet nor keep it awake.
+        let left = Self.angle(away * turn.inverse)
+        if left > 0.004 { turning = true } else if left < 0.001 { turning = false }
+        guard turning else { return }
+        turn = simd_slerp(turn, away, 0.5).normalized
+        // Into the sheet's axes, whose y runs down: a mirror image, in which turns go the other way.
+        let q = turn.real < 0 ? -turn.vector : turn.vector
+        for sheet in sheets.allObjects { sheet.setTurn(SIMD4(-q.x, q.y, -q.z, q.w)) }
+    }
+
+    // MARK: The liquid
 
     private func feed(_ pull: SIMD2<Float>) {
         if !primed {

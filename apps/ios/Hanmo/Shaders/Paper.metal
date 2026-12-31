@@ -496,6 +496,7 @@ struct CompU {
     float4 guideGrid;  // first cell's top left uv.xy, cell size uv.xy
     float4 guideGap;   // gap between cells uv.xy, decoration on (z), 斗方 diamond paper (w)
     float4 gold;       // gold or white on the sheet (0/1), sheet size in cm, the stroke in progress is white (0/1)
+    float4 turn;       // how the sheet is turned from rest under the lights, a quaternion in its own axes (y down)
 };
 
 static float lineMask(float dist, float halfWidth) {
@@ -521,7 +522,15 @@ static float goldFolds(float2 p) {
          + vnoise(p * 2.4 + 71.0) * 0.045;
 }
 
-static float3 goldColor(texture2d<float> fine, texture2d<float> stroke, sampler smp, float2 uv, float2 cm, float pxCM, float wetness) {
+static float3 turned(float3 v, float4 q) {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+// The lights stay where they are in the room while the sheet is turned under them (`turn`), so
+// what each slope of the gold mirrors changes with it. At rest it looks as it does everywhere the
+// device's motion has no say: in pictures, replays and on the web.
+static float3 goldColor(texture2d<float> fine, texture2d<float> stroke, sampler smp, float2 uv, float2 cm, float pxCM, float wetness,
+                        float4 turn) {
     float2 p = uv * cm;
     float e = max(0.013, 0.8 / pxCM);
     float2 dx = float2(e / cm.x, 0.0), dy = float2(0.0, e / cm.y);
@@ -541,9 +550,41 @@ static float3 goldColor(texture2d<float> fine, texture2d<float> stroke, sampler 
     float tone = 0.69 + (1.0 + 0.2 * wetness) * facing + 0.06 * (0.5 - uv.y);
     // Now and then a flake catches the lamp.
     float spark = step(0.985, hash21(cell + 13.0)) * smoothstep(-0.1, 0.25, facing) * seen;
+    // Comes in with the first degree or two, where it still lies on slopes that are bright anyway.
+    float moved = smoothstep(0.0, 0.025, length(turn.xyz));
+    float3 lit = float3(0.0);
+    if (moved > 0.0) {
+        float lean = dot(turned(n, turn).xy - n.xy, GOLD_LIGHT);
+        // Away from the lamp it mirrors the dark of the room; towards it, no more than the wall:
+        // what is brighter than that is the lamp's own image, below.
+        tone += lean * (lean < 0.0 ? 0.95 : 0.25);
+        // The burnished film under the loose powder is what holds an image, so the powder only
+        // frays its edge. The eye and the lamp are near: each part of the sheet is seen at an
+        // angle of its own, and the image travels over the strokes.
+        float3 film = normalize(float3(-relief * 0.8 - folds * 1.05 - flake * 0.05 * seen, 1.0));
+        float2 near = 0.26 * (uv - 0.5) * cm / max(cm.x, cm.y);
+        float2 at = turned(film, turn).xy + near - 0.34 * GOLD_LIGHT;
+        // A long lamp, across the way its light falls, with a faint bloom round it.
+        float2 q = float2(dot(at, GOLD_LIGHT), dot(at, float2(-GOLD_LIGHT.y, GOLD_LIGHT.x)));
+        float lamp = exp(-q.x * q.x / 0.0045 - q.y * q.y / 0.060);
+        float bloom = exp(-q.x * q.x / 0.030 - q.y * q.y / 0.140);
+        // The window behind, wider and much dimmer.
+        float2 w = at + 0.72 * GOLD_LIGHT;
+        float window = exp(-dot(w, w) / 0.022);
+        // Each flake lies at a tilt of its own, and flashes only as it passes the lamp.
+        float2 own = float2(hash21(cell + 29.0), hash21(cell + 47.0)) - 0.5;
+        float2 miss = at + 0.8 * own;
+        float flash = exp(-dot(miss, miss) / 0.0012) * step(0.6, hash21(cell + 61.0)) * seen;
+        // Gold tints whatever it mirrors: even the lamp comes back yellow.
+        lit = moved * (float3(1.0, 0.76, 0.33) * (0.62 * lamp + 0.16 * bloom + 0.16 * window)
+                       + float3(1.0, 0.86, 0.52) * 0.55 * flash);
+        spark *= 1.0 - moved;
+    }
     float3 c = goldRamp(tone + 0.35 * spark);
+    // Added as light is, and rolled off short of white.
+    c = 1.0 - (1.0 - c) * exp(-1.25 * lit);
     // Still wet, it has a skin of water that mirrors the lamp itself.
-    float3 nw = normalize(float3(-relief * 0.8 - folds * 0.8, 1.0));
+    float3 nw = turned(normalize(float3(-relief * 0.8 - folds * 0.8, 1.0)), turn);
     float3 h = normalize(float3(GOLD_LIGHT * 0.75, 0.66) + float3(0.0, 0.0, 1.0));
     return c + wetness * 0.45 * pow(saturate(dot(nw, h)), 70.0);
 }
@@ -760,7 +801,7 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
         float pxCM = u.rect.z / cm.x;
         if (gold > 0.002) {
             float white = saturate(chalk / gold), damp = saturate(wet.a * 5.0);
-            if (white < 0.998) metal = goldColor(fineT, strokeT, smp, uv, cm, pxCM, damp);
+            if (white < 0.998) metal = goldColor(fineT, strokeT, smp, uv, cm, pxCM, damp, u.turn);
             if (white > 0.002) metal = mix(metal, chalkColor(fineT, strokeT, smp, uv, cm, pxCM, pt.g, damp), white);
             metal *= through;
         }

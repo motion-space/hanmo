@@ -31,6 +31,7 @@ private struct CompositeUniforms {
     var guideGrid: SIMD4<Float>
     var guideGap: SIMD4<Float>
     var gold: SIMD4<Float>
+    var turn: SIMD4<Float>
 }
 
 /// Immutable Metal pipelines and samplers shared across every `PaperRenderer`.
@@ -299,6 +300,12 @@ final class PaperRenderer {
     /// What there may be on the sheet, and what the stroke not yet folded in is of (one at most).
     private var films: Films = []
     private var strokeFilm: Films = []
+    /// Where there may be gold on the sheet, in its pixels; nil when there is none.
+    var goldBox: Box? {
+        guard films.contains(.gold), let b = fineBox.map({ Self.union(fineContent, $0) }) ?? fineContent else { return nil }
+        return (Int(Float(b.x0) / fineScale), Int(Float(b.y0) / fineScale),
+                Int((Float(b.x1) / fineScale).rounded(.up)), Int((Float(b.y1) / fineScale).rounded(.up)))
+    }
 
     /// What one history step puts back: the sheet as it was, inside the area the step touched.
     private struct UndoEntry {
@@ -1600,8 +1607,10 @@ final class PaperRenderer {
         return true
     }
 
+    /// `turn`: how the sheet is turned under the lights its gold mirrors, see `DeskMotion.turn`.
     func encodeComposite(into cb: MTLCommandBuffer, pass: MTLRenderPassDescriptor, rect: SIMD4<Float>, shadow: Bool, guides: Bool = true,
-                         bare: Bool = false, copybook showCopybook: Bool = true, scissors: [MTLScissorRect]? = nil) {
+                         bare: Bool = false, copybook showCopybook: Bool = true, turn: SIMD4<Float> = SIMD4(0, 0, 0, 1),
+                         scissors: [MTLScissorRect]? = nil) {
         guard let paperTex, let fine, let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return }
         let strokeTex = fineStroke ?? emptyFineTex
         let gold = paper.flecks > 0
@@ -1628,7 +1637,8 @@ final class PaperRenderer {
             fineBounds: sampleBounds(fineContent), strokeBounds: sampleBounds(fineBox),
             guideGrid: layout.map { SIMD4(Float($0.origin.x), Float($0.origin.y), Float($0.cell.x), Float($0.cell.y)) } ?? SIMD4(0, 0, 1, 1),
             guideGap: SIMD4(Float(layout?.gap.x ?? 0), Float(layout?.gap.y ?? 0), decorTex == nil ? 0 : 1, diamond ? 1 : 0),
-            gold: SIMD4(films.isEmpty ? 0 : 1, Float(width) / max(pxPerCM, 1), Float(height) / max(pxPerCM, 1), strokeFilm == .white ? 1 : 0))
+            gold: SIMD4(films.isEmpty ? 0 : 1, Float(width) / max(pxPerCM, 1), Float(height) / max(pxPerCM, 1), strokeFilm == .white ? 1 : 0),
+            turn: turn)
         enc.setRenderPipelineState(compositePSO)
         enc.setFragmentTexture(wet[cur], index: 0)
         enc.setFragmentTexture(dry[cur], index: 1)
