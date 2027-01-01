@@ -60,6 +60,33 @@ describe('InkRecorder', () => {
     expect(isReplayable(back)).toBe(true);
     expect(Array.from(back.ops[0].stroke!.samples)).toEqual(Array.from(rec.recording.ops[0].stroke!.samples));
   });
+
+  it('prunes unreachable pre-clear ops only once the clear step itself is evicted', () => {
+    const rec = new InkRecorder();
+    const brush = new BrushState();
+    rec.reset(200, 100, null, false);
+    const s1 = write(rec, brush, 0);
+    const s2 = write(rec, brush, 30);
+    const clr = rec.clear();
+    write(rec, brush, 60);
+
+    // Evicting pre-clear strokes while `clr` is still undoable keeps them intact.
+    rec.pruneEvicted(s1);
+    rec.pruneEvicted(s2);
+    rec.undid(clr);
+    expect(rec.recording.ops.length).toBe(3); // s1, s2, post-clear stroke
+    // Evicting an undone clear must not drop anything.
+    rec.pruneEvicted(clr);
+    expect(rec.recording.ops.length).toBe(3);
+
+    // Once `clr` is active again and evicted, pre-clear ops are dropped and fromBlank becomes true.
+    rec.redid(clr);
+    rec.pruneEvicted(clr);
+    expect(rec.recording.fromBlank).toBe(true);
+    expect(rec.recording.ops.length).toBe(1);
+    expect(rec.isReplayable).toBe(true);
+    expect((rec as unknown as { ops: unknown[] }).ops.length).toBe(1);
+  });
 });
 
 describe('InkPlayer', () => {

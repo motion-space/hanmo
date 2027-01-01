@@ -91,6 +91,7 @@ export class PaperRenderer {
   /** The stroke in progress (max-blended) and the part of it already put on the sheet. */
   private layer: Target | null = null;
   private layerDone: Target | null = null;
+  private layerBox: Box | null = null;
   private cur = 0;
 
   // The pigment that fixes where the hairs touch is kept apart at display resolution.
@@ -119,6 +120,8 @@ export class PaperRenderer {
   private stepBox: Box | null = null;
   private stepTag = 0;
   private stepHadGold = false;
+  /** Called when an old undo entry is evicted and can no longer be undone. */
+  onUndoEvict: ((tag: number) => void) | null = null;
 
   private readonly tileSize = 96;
   private tilesX = 0;
@@ -243,6 +246,7 @@ export class PaperRenderer {
     this.paperTex = this.makeTarget(w, h, this.fmt.rgba8);
     this.layer = this.makeTarget(w, h);
     this.layerDone = this.makeTarget(w, h);
+    this.layerBox = null;
     this.undoStack = [];
     this.redoStack = [];
     this.undoBytes = 0;
@@ -264,7 +268,8 @@ export class PaperRenderer {
   }
 
   clear() {
-    for (const t of [...this.wet, ...this.dry, this.fine, this.fineStroke]) t?.clear();
+    for (const t of [...this.wet, ...this.dry, this.layer, this.layerDone, this.fine, this.fineStroke]) t?.clear();
+    this.layerBox = null;
     this.fineBox = null;
     this.fineContent = null;
     this.hasGold = false;
@@ -454,6 +459,24 @@ export class PaperRenderer {
     }
   }
 
+  private clearRect(t: Target, box: Box) {
+    const x0 = Math.max(0, box.x0), y0 = Math.max(0, box.y0);
+    const x1 = Math.min(t.width, box.x1), y1 = Math.min(t.height, box.y1);
+    if (x1 <= x0 || y1 <= y0) return;
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(x0, y0, x1 - x0, y1 - y0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
+  }
+
+  /** Folds the finished stroke's detail into the sheet and files its undo entry. */
+  commitStep() {
+    this.closeStep();
+  }
+
   /** Files the step in progress as a history entry and folds the finished stroke's detail in. */
   private closeStep() {
     let entry: UndoEntry | null = null;
@@ -497,7 +520,7 @@ export class PaperRenderer {
       drawFullscreen(gl);
       gl.disable(gl.BLEND);
       gl.disable(gl.SCISSOR_TEST);
-      this.fineStroke.clear();
+      this.clearRect(this.fineStroke, fb);
       this.fineContent = union(this.fineContent, fb);
       this.fineBox = null;
     }
@@ -509,6 +532,7 @@ export class PaperRenderer {
         const old = this.undoStack.shift()!;
         this.undoBytes -= entryBytes(old);
         disposeEntry(old);
+        this.onUndoEvict?.(old.tag);
       }
     }
     this.stepOpen = false;
@@ -636,9 +660,12 @@ export class PaperRenderer {
     }
     this.pendingFine = [];
     this.pendingFineTiles.clear();
-    if (this.fineBox) this.fineStroke?.clear();
-    this.layer?.clear();
-    this.layerDone?.clear();
+    if (this.fineBox && this.fineStroke) this.clearRect(this.fineStroke, this.fineBox);
+    if (this.layerBox) {
+      if (this.layer) this.clearRect(this.layer, this.layerBox);
+      if (this.layerDone) this.clearRect(this.layerDone, this.layerBox);
+      this.layerBox = null;
+    }
     this.fineBox = null;
     this.strokeGold = false;
     this.hasGold = this.stepHadGold;
@@ -795,8 +822,11 @@ export class PaperRenderer {
   beginStroke() {
     this.strokeID++;
     if (!this.stepOpen) this.closeStep();
-    this.layer?.clear();
-    this.layerDone?.clear();
+    if (this.layerBox) {
+      if (this.layer) this.clearRect(this.layer, this.layerBox);
+      if (this.layerDone) this.clearRect(this.layerDone, this.layerBox);
+      this.layerBox = null;
+    }
   }
 
   private drawStamps(list: StampList) {
@@ -827,6 +857,7 @@ export class PaperRenderer {
     gl.blendFunc(gl.ONE, gl.ONE);
 
     if (contact.count > 0) {
+      this.layerBox = union(this.layerBox, { x0: bx0, y0: by0, x1: bx1, y1: by1 });
       if (contact.hasGold) this.hasGold = this.strokeGold = true;
       gl.blendEquation(gl.MAX);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.layer.fbo);
@@ -1062,16 +1093,21 @@ export class PaperRenderer {
    * got that far. Everything it asks of the context is asked before it first waits, so the caller
    * may go on changing the target straight after the call.
    */
-  private async readHalves(t: Target, x: number, y: number, w: number, h: number): Promise<Uint16Array> {
+  private async readHalves(t: Target, x: number, y: number, w: number, h: number, dst?: Uint16Array): Promise<Uint16Array> {
     const gl = this.gl;
     if (readsHalves === null) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
       readsHalves = gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT) === gl.RGBA && gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE) === gl.HALF_FLOAT;
     }
-    const halves = readsHalves;
-    const out = halves ? new Uint16Array(w * h * 4) : new Float32Array(w * h * 4);
-    await this.readLater(t, x, y, w, h, halves ? gl.HALF_FLOAT : gl.FLOAT, out);
-    return out instanceof Uint16Array ? out : floatsToHalves(out);
+    const count = w * h * 4;
+    if (readsHalves) {
+      const out = dst ?? new Uint16Array(count);
+      await this.readLater(t, x, y, w, h, gl.HALF_FLOAT, out);
+      return out;
+    }
+    const floats = new Float32Array(count);
+    await this.readLater(t, x, y, w, h, gl.FLOAT, floats);
+    return floatsToHalves(floats, dst);
   }
 
   /** Fills `out` with a rectangle of `t` as it is now, once the GPU has got that far. */
@@ -1079,27 +1115,31 @@ export class PaperRenderer {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
     const buffer = gl.createBuffer()!;
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
-    gl.bufferData(gl.PIXEL_PACK_BUFFER, out.byteLength, gl.STREAM_READ);
-    gl.readPixels(x, y, w, h, gl.RGBA, type, 0);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    const sync = fence(gl);
-    if (sync) {
-      for (let tries = 0; tries < 2000; tries++) {
-        await new Promise((resolve) => setTimeout(resolve, 4));
-        if (gl.isContextLost()) break;
-        const state = gl.clientWaitSync(sync, 0, 0);
-        if (state !== gl.TIMEOUT_EXPIRED) break;
-      }
-      gl.deleteSync(sync);
-    }
-    if (!gl.isContextLost()) {
+    let sync: WebGLSync | null = null;
+    try {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
-      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, out.byteLength, gl.STREAM_READ);
+      gl.readPixels(x, y, w, h, gl.RGBA, type, 0);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      sync = fence(gl);
+      if (sync) {
+        for (let tries = 0; tries < 2000; tries++) {
+          await new Promise((resolve) => setTimeout(resolve, 4));
+          if (gl.isContextLost()) break;
+          const state = gl.clientWaitSync(sync, 0, 0);
+          if (state !== gl.TIMEOUT_EXPIRED) break;
+        }
+      }
+      if (!gl.isContextLost()) {
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      }
+    } finally {
+      if (sync && !gl.isContextLost()) gl.deleteSync(sync);
+      if (!gl.isContextLost()) gl.deleteBuffer(buffer);
     }
-    gl.deleteBuffer(buffer);
   }
 
   /**
@@ -1156,43 +1196,45 @@ export class PaperRenderer {
     const w = box.x1 - box.x0, h = box.y1 - box.y0;
     const header = new Int32Array([FINE_MAGIC, this.fineWidth, this.fineHeight, box.x0, box.y0, w, h]);
     if (w <= 0 || h <= 0 || !this.fine) return header.buffer;
-    let pixels: Uint16Array;
+    const out = new ArrayBuffer(header.byteLength + w * h * 8);
+    new Int32Array(out, 0, header.length).set(header);
+    const pixels = new Uint16Array(out, header.byteLength, w * h * 4);
     if (this.stepOpen && this.fineBox && this.fineStroke) {
       const gl = this.gl, fb = this.fineBox;
       const temp = this.snapshot(this.fine, box);
-      if (this.strokeGold) {
+      try {
+        if (this.strokeGold) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, temp.fbo);
+          gl.viewport(-box.x0, -box.y0, this.fineWidth, this.fineHeight);
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(fb.x0 - box.x0, fb.y0 - box.y0, fb.x1 - fb.x0, fb.y1 - fb.y0);
+          gl.enable(gl.BLEND);
+          gl.blendEquation(gl.FUNC_ADD);
+          gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+          gl.bindVertexArray(this.emptyVAO);
+          this.coverFine.use().tex('uSrc', 0, this.fineStroke.tex);
+          drawFullscreen(gl);
+        }
         gl.bindFramebuffer(gl.FRAMEBUFFER, temp.fbo);
         gl.viewport(-box.x0, -box.y0, this.fineWidth, this.fineHeight);
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(fb.x0 - box.x0, fb.y0 - box.y0, fb.x1 - fb.x0, fb.y1 - fb.y0);
         gl.enable(gl.BLEND);
         gl.blendEquation(gl.FUNC_ADD);
-        gl.blendFuncSeparate(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        gl.blendFunc(gl.ONE, gl.ONE);
         gl.bindVertexArray(this.emptyVAO);
-        this.coverFine.use().tex('uSrc', 0, this.fineStroke.tex);
+        this.fold.use().tex('uSrc', 0, this.fineStroke.tex);
         drawFullscreen(gl);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.SCISSOR_TEST);
+        await this.readHalves(temp, 0, 0, w, h, pixels);
+      } finally {
+        temp.dispose();
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, temp.fbo);
-      gl.viewport(-box.x0, -box.y0, this.fineWidth, this.fineHeight);
-      gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(fb.x0 - box.x0, fb.y0 - box.y0, fb.x1 - fb.x0, fb.y1 - fb.y0);
-      gl.enable(gl.BLEND);
-      gl.blendEquation(gl.FUNC_ADD);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      gl.bindVertexArray(this.emptyVAO);
-      this.fold.use().tex('uSrc', 0, this.fineStroke.tex);
-      drawFullscreen(gl);
-      gl.disable(gl.BLEND);
-      gl.disable(gl.SCISSOR_TEST);
-      pixels = await this.readHalves(temp, 0, 0, w, h);
-      temp.dispose();
     } else {
-      pixels = await this.readHalves(this.fine, box.x0, box.y0, w, h);
+      await this.readHalves(this.fine, box.x0, box.y0, w, h, pixels);
     }
-    const out = new Uint8Array(header.byteLength + pixels.byteLength);
-    out.set(new Uint8Array(header.buffer), 0);
-    out.set(new Uint8Array(pixels.buffer), header.byteLength);
-    return out.buffer;
+    return out;
   }
 
   loadFine(buffer: ArrayBuffer) {
@@ -1277,10 +1319,9 @@ export class PaperRenderer {
     const { target, w, h } = drawn;
     const px = new Uint8ClampedArray(w * h * 4);
     const read = this.readLater(target, 0, 0, w, h, this.gl.UNSIGNED_BYTE, px);
-    return read.then(() => {
-      target.dispose();
-      return this.imageFrom(px, w, h, bare);
-    });
+    return read
+      .then(() => this.imageFrom(px, w, h, bare))
+      .finally(() => target.dispose());
   }
 
   /** `over` draws on top of the sheet (premultiplied, into the bound target of the size it is given). */

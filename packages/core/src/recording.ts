@@ -309,6 +309,18 @@ export class InkRecorder {
     this.undone.delete(tag);
   }
 
+  /**
+   * Called when the canvas evicts an undo step that can no longer be undone. If that step was a
+   * `clear`, everything before and including it can never return to the sheet and is dropped.
+   */
+  pruneEvicted(tag: number) {
+    const i = this.ops.findIndex((o) => o.tag === tag);
+    if (i < 0 || this.undone.has(tag) || this.ops[i].op.kind !== 'clear') return;
+    for (let k = 0; k <= i; k++) this.undone.delete(this.ops[k].tag);
+    this.ops = this.ops.slice(i + 1);
+    this.fromBlank = true;
+  }
+
   /** What is on the sheet now, from the last time it was blank. */
   get recording(): InkRecording {
     let kept = this.ops.filter((o) => !this.undone.has(o.tag)).map((o) => o.op);

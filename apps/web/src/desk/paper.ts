@@ -156,6 +156,7 @@ export class PaperScene implements Drawable {
   ) {
     this.renderer = new PaperRenderer(gl);
     this.renderer.fineBudget = 8_000_000;
+    this.renderer.onUndoEvict = (tag) => this.recorder.pruneEvicted(tag);
     this.engine = new StrokeEngine(brush);
   }
 
@@ -562,6 +563,9 @@ export class PaperScene implements Drawable {
   /** Settled ink layers, how they were written, and a thumbnail, for saving. */
   async export(): Promise<SheetExport | null> {
     const r = this.renderer;
+    // When idle between strokes, fold the finished stroke into `fine` first so `fineData()` reads
+    // `fine` directly instead of allocating a temporary full-sheet GPU target.
+    if (!this.writing && !this.engine.hasPendingStamps) r.commitStep();
     // All of it is taken now, as the sheet is at this moment; the pixels arrive later without
     // holding the page up, and the pen may go on writing meanwhile.
     const ink = r.inkData();
