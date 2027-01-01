@@ -359,10 +359,11 @@ struct SnowThumb: View {
     }
 }
 
-/// What 青苔 looks like, small: a stroke with moss on it, as the app itself drew it.
+/// What 青苔 looks like, small: the stroke of `SnowThumb` on white, with moss along its top in
+/// place of the snow, as the app itself drew it.
 struct MossThumb: View {
     var body: some View {
-        Color(red: 0.95, green: 0.93, blue: 0.88)
+        Color.white
             .overlay { Image("MossThumb").resizable().scaledToFill() }
             .clipped()
     }
