@@ -83,7 +83,11 @@ final class WritingStage {
     }
 
     func setEffect(_ wanted: SheetEffect?) {
-        guard let wanted else { return effect = nil }
+        if renderer.cast != wanted?.cast {
+            renderer.cast = wanted?.cast
+            whole = true
+        }
+        guard let wanted, wanted.isLaid else { return effect = nil }
         if effect == nil {
             effect = SheetEffects(device: renderer.device)
             // A playback is over in seconds: at the desk's pace the moss would hardly be up by then.
@@ -228,6 +232,7 @@ final class WritingStage {
         painted += 1
         var boxes = boxes
         if drying { boxes += renderer.wetRects }
+        boxes = boxes.map(renderer.reach)
         self.boxes.removeAll(keepingCapacity: true)
         touched.removeAll(keepingCapacity: true)
         guard whole || !boxes.isEmpty else { return false }

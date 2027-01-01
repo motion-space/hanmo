@@ -113,10 +113,11 @@ final class CanvasController: ObservableObject {
     /// The sheet as a picture, by default at the full resolution it was written in.
     /// `paper: false` gives the ink alone on a transparent ground.
     /// `effects` lays whatever lies on the strokes (snow, moss) over it, as it lies now.
+    /// `cast` has the ink's shadow in it: as `effects`, unless it is said.
     /// `lying` gives the sheet as it is seen on the desk, its edge torn and clear past that.
-    func picture(guides: Bool, paper: Bool = true, copybook: Bool = true, effects: Bool = false, lying: Bool = false, maxSide: Int = 6000) -> UIImage? {
+    func picture(guides: Bool, paper: Bool = true, copybook: Bool = true, effects: Bool = false, cast: Bool? = nil, lying: Bool = false, maxSide: Int = 6000) -> UIImage? {
         guard let view, let renderer = view.renderer,
-              let image = renderer.image(maxSide: maxSide, guides: guides, bare: !paper, copybook: copybook, lying: lying) else { return nil }
+              let image = renderer.image(maxSide: maxSide, guides: guides, bare: !paper, copybook: copybook, cast: cast ?? effects, lying: lying) else { return nil }
         guard effects, let base = image.cgImage,
               let layer = view.effect,
               let laid = layer.still(width: base.width, height: base.height, queue: renderer.queue) else { return image }
@@ -449,7 +450,8 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
         engine.paper = newRenderer.paper
         engine.pxPerCM = pxPerCM
         recorder.reset(width: newRenderer.width, height: newRenderer.height, continuing: recording, blank: blank)
-        effect = wanted.map { _ in SheetEffects(device: newRenderer.device) }
+        newRenderer.cast = wanted?.cast
+        effect = wanted?.isLaid == true ? SheetEffects(device: newRenderer.device) : nil
         effect?.layOut(width: newRenderer.width, height: newRenderer.height)
         effect?.set(wanted, settled: settled)
         zoomBack = nil
@@ -656,13 +658,16 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     }
 
     func setEffect(_ wanted: SheetEffect?, settled: SheetEffect.Fill = .init()) {
-        if effect == nil, wanted != nil, let renderer {
+        let recast = renderer?.cast != wanted?.cast
+        renderer?.cast = wanted?.cast
+        if effect == nil, wanted?.isLaid == true, let renderer {
             effect = SheetEffects(device: renderer.device)
             if renderer.width > 0 { effect?.layOut(width: renderer.width, height: renderer.height) }
         }
         // What is no longer wanted goes over the next few frames.
         effect?.set(wanted, settled: settled)
-        wake(full: false)
+        // The shadow is part of the sheet's own picture.
+        wake(full: recast)
     }
 
     func setRubber(_ rubber: Rubber?) {
@@ -1718,9 +1723,11 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             }
             boxes += renderer.retiredRects
             boxes += rubbedBoxes
-            if turnMoved { boxes += renderer.goldRects }
             // Drying is slow to the eye: 15 to 20 times a second is plenty.
             if frameCount % (preferredFramesPerSecond > 60 ? 6 : 2) == 0, !Perf.noDamp { boxes += renderer.wetRects }
+            // Where the ink changes its shadow does, a little way off.
+            boxes = boxes.map(renderer.reach)
+            if turnMoved { boxes += renderer.goldRects }
             if renderer.hover != drawnHover {
                 for h in [drawnHover, renderer.hover] where h.w > 0 {
                     let cx = Int(h.x * Float(renderer.width)), cy = Int(h.y * Float(renderer.height))

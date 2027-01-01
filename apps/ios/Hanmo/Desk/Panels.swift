@@ -368,6 +368,15 @@ struct MossThumb: View {
     }
 }
 
+/// What 投影 looks like, small: a stroke and its shadow, as the app itself drew them.
+struct ShadowThumb: View {
+    var body: some View {
+        Color(red: 0.95, green: 0.93, blue: 0.88)
+            .overlay { Image("ShadowThumb").resizable().scaledToFill() }
+            .clipped()
+    }
+}
+
 /// 特效: what there is, each with a picture of what it does and whether it is on; under them,
 /// the settings of the one chosen.
 struct EffectsPanel: View {
@@ -376,6 +385,8 @@ struct EffectsPanel: View {
     @Binding var snow: SnowEffect?
     /// The work's moss, nil when there is none on it.
     @Binding var moss: MossEffect?
+    /// The shadow of the work's ink, nil when it has none.
+    @Binding var shadow: CastShadow?
     /// 光影: the light across the desk. The desk's, not the work's.
     @AppStorage("deskLight") private var light = ""
     @AppStorage(DeskLight.Keys.last) private var lastLight = "window"
@@ -387,7 +398,7 @@ struct EffectsPanel: View {
     @AppStorage(DeskLight.Keys.slant) private var slant = 0.0
     @AppStorage(DeskLight.Keys.power) private var power = DeskLight.strength
 
-    private enum Effect: Hashable { case snow, moss, light }
+    private enum Effect: Hashable { case snow, moss, shadow, light }
     /// The one whose settings are shown.
     @State private var shown: Effect?
 
@@ -402,6 +413,9 @@ struct EffectsPanel: View {
             new.fill = nil
             moss = $0 ? new : nil
         })
+    }
+    private var casting: Binding<Bool> {
+        Binding(get: { shadow != nil }, set: { shadow = $0 ? session.shadow : nil })
     }
     private var lit: Binding<Bool> {
         Binding(get: { !light.isEmpty }, set: { light = $0 ? lastLight : "" })
@@ -418,7 +432,7 @@ struct EffectsPanel: View {
     private var size: Binding<Double> {
         Binding(get: { dragged ?? snow?.size ?? session.snowSize }, set: {
             dragged = $0
-            if let shown = SheetEffect(snow: $0, moss: moss) { preview(shown) }
+            if let shown = SheetEffect(snow: $0, moss: moss, cast: shadow) { preview(shown) }
         })
     }
     private var thickness: Binding<Double> {
@@ -426,11 +440,27 @@ struct EffectsPanel: View {
             dragged = $0
             var tried = moss ?? session.moss
             tried.size = $0
-            if let shown = SheetEffect(snow: snow?.size, moss: tried) { preview(shown) }
+            if let shown = SheetEffect(snow: snow?.size, moss: tried, cast: shadow) { preview(shown) }
         })
     }
     private var growth: Binding<Double> {
         Binding(get: { draggedSpeed ?? moss?.speed ?? session.moss.speed }, set: { draggedSpeed = $0 })
+    }
+    /// The shadow under the finger, as `dragged`.
+    @State private var draggedShadow: CastShadow?
+    private func casts(_ part: WritableKeyPath<CastShadow, Double>) -> Binding<Double> {
+        Binding(get: { (draggedShadow ?? shadow ?? session.shadow)[keyPath: part] }, set: {
+            var tried = draggedShadow ?? shadow ?? session.shadow
+            tried[keyPath: part] = $0
+            draggedShadow = tried
+            if let shown = SheetEffect(snow: snow?.size, moss: moss, cast: tried) { preview(shown) }
+        })
+    }
+    private func setShadow() {
+        guard let draggedShadow else { return }
+        shadow = draggedShadow
+        session.shadow = draggedShadow
+        self.draggedShadow = nil
     }
     /// One of what comes with the moss.
     private func extra(_ name: LocalizedStringKey, _ part: WritableKeyPath<MossEffect, Bool>) -> some View {
@@ -530,6 +560,31 @@ struct EffectsPanel: View {
     }
 
     @ViewBuilder
+    private var shadowSettings: some View {
+        heading("投影", "字迹在身后的纸上落下影子，像浮在纸面上。", on: casting)
+        if shadow != nil {
+            let now = draggedShadow ?? shadow ?? session.shadow
+            PanelSlider(title: "投影强度", value: casts(\.strength), range: CastShadow.strengths,
+                        reading: "\(Int((now.strength * 100).rounded()))%", ended: setShadow)
+            PanelSlider(title: "模糊半径", value: casts(\.blur), range: CastShadow.blurs, reading: Self.length(now.blur), ended: setShadow)
+            PanelSlider(title: "投影方向", value: casts(\.angle), range: CastShadow.angles, reading: Self.way(now.angle),
+                        low: .rotateLeft, high: .rotateRight, step: 1, ended: setShadow)
+            PanelSlider(title: "投影距离", value: casts(\.distance), range: CastShadow.distances, reading: Self.length(now.distance), ended: setShadow)
+        }
+    }
+
+    /// A length on the paper, in the reader's own way of writing it.
+    private static func length(_ cm: Double) -> String {
+        Measurement(value: cm * 10, unit: UnitLength.millimeters)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided, numberFormatStyle: .number.precision(.fractionLength(1))))
+    }
+    /// A direction as an arrow that points there, and in degrees.
+    private static func way(_ angle: Double) -> String {
+        let arrows = ["→", "↘", "↓", "↙", "←", "↖", "↑", "↗"]
+        return "\(arrows[Int((angle / 45).rounded()) % 8]) \(Int(angle.rounded()))°"
+    }
+
+    @ViewBuilder
     private var lightSettings: some View {
         heading("光影", "阳光透过窗子或枝叶落在书案上。是书案上的光，不属于作品；分享时可以一并带上。", on: lit)
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3), spacing: 10) {
@@ -582,9 +637,10 @@ struct EffectsPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 PanelSection(title: "特效") {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 3), spacing: 12) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 2), spacing: 12) {
                         card(.snow, "下雪", on: snow != nil) { SnowThumb() }
                         card(.moss, "青苔", on: moss != nil) { MossThumb() }
+                        card(.shadow, "投影", on: shadow != nil) { ShadowThumb() }
                         card(.light, "光影", on: !light.isEmpty) { LightThumb(style: light.isEmpty ? lastLight : light) }
                     }
                 }
@@ -593,6 +649,7 @@ struct EffectsPanel: View {
                     switch shown ?? .snow {
                     case .snow: snowSettings
                     case .moss: mossSettings
+                    case .shadow: shadowSettings
                     case .light: lightSettings
                     }
                 }
@@ -604,11 +661,12 @@ struct EffectsPanel: View {
         .frame(idealHeight: 580)
         .animation(.easeOut(duration: 0.2), value: snow != nil)
         .animation(.easeOut(duration: 0.2), value: moss != nil)
+        .animation(.easeOut(duration: 0.2), value: shadow != nil)
         .animation(.easeOut(duration: 0.2), value: light)
         .animation(.easeOut(duration: 0.2), value: shown)
         .onAppear {
             // It opens on what is on: the light, if only the light is.
-            if shown == nil { shown = snow != nil ? .snow : moss != nil ? .moss : !light.isEmpty ? .light : .snow }
+            if shown == nil { shown = snow != nil ? .snow : moss != nil ? .moss : shadow != nil ? .shadow : !light.isEmpty ? .light : .snow }
         }
     }
 }
