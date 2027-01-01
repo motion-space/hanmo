@@ -77,6 +77,7 @@ struct SealMakerView: View {
                     .pickerStyle(.segmented)
                     if script.fullFormsOnly {
                         Toggle("简体转成繁体", isOn: $turning)
+                            .toggleStyle(.ink)
                             .font(.system(size: 15))
                             .padding(.horizontal, 4)
                     }

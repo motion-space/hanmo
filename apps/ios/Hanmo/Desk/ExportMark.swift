@@ -215,6 +215,7 @@ struct ExportMarkRow: View {
                 }
             }
         }
+        .toggleStyle(.ink)
         // The switch stands a little out past its own bounds.
         .padding(.trailing, 3)
         .onChanged(of: pro.isPro) { if $0, paywall { marked = false } }

@@ -179,6 +179,7 @@ struct PlaybackView: View {
                 }
                 if onSomething {
                     Toggle(isOn: $tornEdge) { Text("纸张毛边").font(.system(size: 13)) }
+                        .toggleStyle(.ink)
                         // The switch stands a little out past its own bounds.
                         .padding(.trailing, 3)
                 }

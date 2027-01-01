@@ -136,6 +136,7 @@ struct SettingsView: View {
                             if pro.isPro { pro.cloudWanted = on } else if on { paywall = .cloud }
                         }))
                         .labelsHidden()
+                        .toggleStyle(.ink)
                     }
                     if pro.cloudOn {
                         SettingsDivider()

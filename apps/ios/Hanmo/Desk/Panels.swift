@@ -471,6 +471,7 @@ struct EffectsPanel: View {
         })) {
             Text(name).font(.system(size: 14, design: .serif))
         }
+        .toggleStyle(.ink)
     }
 
     private static let warmColours: [Color] = stride(from: DeskLight.warmths.lowerBound, through: DeskLight.warmths.upperBound, by: 470).map {
@@ -516,6 +517,7 @@ struct EffectsPanel: View {
             Toggle(isOn: on) {
                 Text(name).font(.system(size: 16, weight: .semibold, design: .serif))
             }
+            .toggleStyle(.ink)
             Text(about)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
@@ -770,6 +772,7 @@ struct CopybookPanel: View {
         })
         PanelSection(title: "字帖") {
             Toggle("显示字帖", isOn: Binding(get: { !c.isHidden }, set: { v in change { $0.hidden = v ? nil : true } }))
+                .toggleStyle(.ink)
                 .font(.system(size: 15))
                 .padding(.vertical, 6)
                 .padding(.horizontal, 14)

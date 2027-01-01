@@ -48,6 +48,71 @@ private struct PanelScheme: ViewModifier {
     }
 }
 
+/// The system switch in ink: a dark track and a white knob in the light, and in the dark, where
+/// the accent is near white, a pale track and a dark knob. SwiftUI's own has no say over its knob,
+/// which stays white and is lost on that track. Each toggle asks for it: a style set further up
+/// does not reach into sheets and covers.
+struct InkToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        // Leaves the label out where labels are hidden.
+        LabeledContent {
+            InkSwitch(isOn: configuration.$isOn).fixedSize()
+        } label: {
+            configuration.label
+        }
+        // Read out, and worked by voice, as the one control it is.
+        .accessibilityRepresentation { Toggle(configuration).toggleStyle(.switch) }
+    }
+}
+
+extension ToggleStyle where Self == InkToggleStyle {
+    static var ink: InkToggleStyle { InkToggleStyle() }
+}
+
+private struct InkSwitch: UIViewRepresentable {
+    @Binding var isOn: Bool
+
+    private static let knob = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.13, alpha: 1) : .white }
+
+    func makeUIView(context: Context) -> UISwitch {
+        let view = UISwitch()
+        view.onTintColor = UIColor(named: "AccentColor")
+        view.isOn = isOn
+        view.addTarget(context.coordinator, action: #selector(Coordinator.changed), for: .valueChanged)
+        return view
+    }
+
+    func updateUIView(_ view: UISwitch, context: Context) {
+        context.coordinator.isOn = $isOn
+        view.isEnabled = context.environment.isEnabled
+        if view.isOn != isOn { view.setOn(isOn, animated: !context.transaction.disablesAnimations) }
+        Self.paint(view)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(isOn: $isOn) }
+
+    /// Only the pale track needs the dark knob; off, the track is grey and the knob white.
+    private static func paint(_ view: UISwitch) {
+        view.thumbTintColor = view.isOn ? knob : .white
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        var isOn: Binding<Bool>
+        init(isOn: Binding<Bool>) { self.isOn = isOn }
+
+        @objc func changed(_ sender: UISwitch) {
+            isOn.wrappedValue = sender.isOn
+            // A change may be turned down (the paywall comes up instead): back to what holds.
+            DispatchQueue.main.async { [self] in
+                guard sender.isOn != isOn.wrappedValue else { return }
+                sender.setOn(isOn.wrappedValue, animated: true)
+                InkSwitch.paint(sender)
+            }
+            InkSwitch.paint(sender)
+        }
+    }
+}
+
 /// The radius of each of the window's four corners, and its size: a screen's corners need not
 /// all be alike (the outside of an iPhone Duo is rounded less along the hinge).
 struct ScreenCorners: Equatable {
