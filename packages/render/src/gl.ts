@@ -340,8 +340,8 @@ export function toHalf(v: number): number {
   return sign | (exp << 10) | (mant >>> 13);
 }
 
-export function floatsToHalves(src: Float32Array): Uint16Array {
-  const out = new Uint16Array(src.length);
+export function floatsToHalves(src: Float32Array, dst?: Uint16Array): Uint16Array {
+  const out = dst ?? new Uint16Array(src.length);
   for (let i = 0; i < src.length; i++) out[i] = src[i] === 0 ? 0 : toHalf(src[i]);
   return out;
 }

@@ -42,13 +42,14 @@ interface Entry {
 export class SpriteCache {
   dpr = 1;
   private entries = new Map<string, Entry>();
+  private slots = new Map<string, string>();
   private scratch: HTMLCanvasElement | OffscreenCanvas;
   private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   private measureCtx: CanvasRenderingContext2D;
   private nextID = 1;
   private frame = 0;
   private bytes = 0;
-  private readonly budget = 192 << 20;
+  private readonly budget = 64 << 20;
   /** What each piece of lettering measures: setting a canvas's font and measuring is slow (most of
    *  all in Safari), and the same few labels are asked for every frame. */
   private measured = new Map<string, { width: number; ascent: number; descent: number }>();
@@ -106,6 +107,14 @@ export class SpriteCache {
     this.gl.deleteTexture(e.sprite.tex);
     this.bytes -= e.bytes;
     this.entries.delete(key);
+  }
+
+  /** Like `get`, but keeps only the latest `key` for `slot` and drops the previous texture immediately. */
+  getSlotted(slot: string, key: string, w: number, h: number, draw: (ctx: CanvasRenderingContext2D) => void, pad = 0): Sprite {
+    const prev = this.slots.get(slot);
+    if (prev && prev !== key) this.drop(prev);
+    this.slots.set(slot, key);
+    return this.get(key, w, h, draw, pad);
   }
 
   /**
@@ -228,6 +237,7 @@ export class SpriteCache {
   clear() {
     for (const e of this.entries.values()) this.gl.deleteTexture(e.sprite.tex);
     this.entries.clear();
+    this.slots.clear();
     this.bytes = 0;
   }
 }

@@ -371,3 +371,137 @@ describe('PaperScene replay snow lifecycle', () => {
     scene.dispose();
   });
 });
+
+describe('PaperScene & PaperRenderer long-session stability', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('commits finished stroke before export to avoid temporary fine Target allocation and preserves undo', async () => {
+    let texturesCreated = 0;
+    let texturesDeleted = 0;
+    let buffersCreated = 0;
+    let buffersDeleted = 0;
+    const { gl } = makePaperMockGL();
+    const raw = gl as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const origCreateTex = raw.createTexture;
+    const origDeleteTex = raw.deleteTexture;
+    const origCreateBuf = raw.createBuffer;
+    const origDeleteBuf = raw.deleteBuffer;
+    raw.createTexture = () => {
+      texturesCreated++;
+      return origCreateTex();
+    };
+    raw.deleteTexture = (t: unknown) => {
+      texturesDeleted++;
+      return origDeleteTex(t);
+    };
+    raw.createBuffer = () => {
+      buffersCreated++;
+      return origCreateBuf();
+    };
+    raw.deleteBuffer = (b: unknown) => {
+      buffersDeleted++;
+      return origDeleteBuf(b);
+    };
+
+    const brush = new BrushState();
+    brush.load = 0.8;
+    const scene = new PaperScene(gl, brush);
+    scene.dpr = 1;
+    scene.setArea({ x: 0, y: 0, w: 800, h: 600 });
+    scene.layOut(30, 30, null);
+    // Stub thumbnail() since Node test env has no DOM canvas.toBlob.
+    scene.thumbnail = () => Promise.resolve(null);
+
+    // Draw and finish a stroke so stepOpen is true with fineBox populated.
+    const down = { pointerId: 1, pointerType: 'pen', clientX: 200, clientY: 200, pressure: 0.6, timeStamp: 1000 } as PointerEvent;
+    const move = { pointerId: 1, pointerType: 'pen', clientX: 260, clientY: 240, pressure: 0.6, timeStamp: 1020 } as PointerEvent;
+    const up = { pointerId: 1, pointerType: 'pen', clientX: 280, clientY: 250, pressure: 0.5, timeStamp: 1040 } as PointerEvent;
+    scene.onDown({ x: 200, y: 200, startX: 200, startY: 200, e: down, moved: false });
+    scene.onMove({ x: 260, y: 240, startX: 200, startY: 200, e: move, moved: true });
+    scene.onUp({ x: 280, y: 250, startX: 200, startY: 200, e: up, moved: true });
+    scene.step();
+
+    expect(scene.writing).toBe(false);
+    expect(scene.canUndo).toBe(true);
+
+    // Export commits the finished step (creating 3 undo entry targets: wet, dry, finePatch)
+    // and then reads `fine` directly without allocating an extra `temp` Target!
+    const texBeforeExport = texturesCreated;
+    const bufBeforeExport = buffersCreated;
+    const exp = await scene.export();
+    expect(exp).not.toBeNull();
+    // 3 textures for the committed UndoEntry (wet, dry, finePatch); 0 extra temp Target for fineData!
+    expect(texturesCreated - texBeforeExport).toBe(3);
+    // PBOs created during export (ink + fine) are all deleted.
+    expect(buffersCreated - bufBeforeExport).toBe(2);
+    expect(buffersDeleted).toBeGreaterThanOrEqual(2);
+    // Fine buffer has valid HMF1 header and exact byte length.
+    const hdr = new Int32Array(exp!.fine, 0, 7);
+    expect(hdr[0]).toBe(0x31464d48);
+    expect(exp!.fine.byteLength).toBe(28 + hdr[5] * hdr[6] * 8);
+
+    // Undo still works seamlessly after export committed the step.
+    expect(scene.canUndo).toBe(true);
+    scene.undo();
+    expect(scene.canUndo).toBe(false);
+    expect(scene.canRedo).toBe(true);
+
+    scene.dispose();
+    expect(texturesDeleted).toBe(texturesCreated);
+  });
+
+  it('disposes temporary GPU targets and PBOs if readback throws', async () => {
+    let texturesCreated = 0;
+    let texturesDeleted = 0;
+    let buffersCreated = 0;
+    let buffersDeleted = 0;
+    const { gl } = makePaperMockGL();
+    const raw = gl as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const origCreateTex = raw.createTexture;
+    const origDeleteTex = raw.deleteTexture;
+    const origCreateBuf = raw.createBuffer;
+    const origDeleteBuf = raw.deleteBuffer;
+    raw.createTexture = () => {
+      texturesCreated++;
+      return origCreateTex();
+    };
+    raw.deleteTexture = (t: unknown) => {
+      texturesDeleted++;
+      return origDeleteTex(t);
+    };
+    raw.createBuffer = () => {
+      buffersCreated++;
+      return origCreateBuf();
+    };
+    raw.deleteBuffer = (b: unknown) => {
+      buffersDeleted++;
+      return origDeleteBuf(b);
+    };
+    raw.getBufferSubData = () => {
+      throw new Error('simulated GPU readback error');
+    };
+
+    const brush = new BrushState();
+    brush.load = 0.8;
+    const scene = new PaperScene(gl, brush);
+    scene.dpr = 1;
+    scene.setArea({ x: 0, y: 0, w: 800, h: 600 });
+    scene.layOut(30, 30, null);
+
+    // Open a stroke and leave it mid-stroke so fineData() takes the `temp` Target path.
+    const down = { pointerId: 1, pointerType: 'pen', clientX: 200, clientY: 200, pressure: 0.6, timeStamp: 1000 } as PointerEvent;
+    const move = { pointerId: 1, pointerType: 'pen', clientX: 260, clientY: 240, pressure: 0.6, timeStamp: 1020 } as PointerEvent;
+    scene.onDown({ x: 200, y: 200, startX: 200, startY: 200, e: down, moved: false });
+    scene.onMove({ x: 260, y: 240, startX: 200, startY: 200, e: move, moved: true });
+    scene.step();
+
+    await expect(scene.renderer.fineData()).rejects.toThrow('simulated GPU readback error');
+    await expect(scene.renderer.imageLater(400)).rejects.toThrow('simulated GPU readback error');
+
+    scene.dispose();
+    expect(texturesDeleted).toBe(texturesCreated);
+    expect(buffersDeleted).toBe(buffersCreated);
+  });
+});

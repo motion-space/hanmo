@@ -22,32 +22,35 @@ import { drawRubber } from './rubber';
 
 export type Content = (x: number, y: number, w: number) => number;
 
-export function brushSprite(ui: UI, kind: BrushKind, w: number, h: number, opts: { ink?: [number, number, number]; load?: number; scale?: number; shadow?: [number, number, number, number] } = {}) {
+export function brushSprite(
+  ui: UI,
+  kind: BrushKind,
+  w: number,
+  h: number,
+  opts: { ink?: [number, number, number]; load?: number; scale?: number; shadow?: [number, number, number, number]; slot?: string } = {},
+) {
   const ink = opts.ink?.map((v) => v.toFixed(2)).join(',') ?? '';
   const load = Math.round((opts.load ?? 0) * 50) / 50;
   const sh = opts.shadow;
-  return ui.sprites.get(
-    `brush|${kind.id}|${w.toFixed(1)}x${h.toFixed(1)}|${ink}|${load}|${opts.scale ?? 1}|${sh?.join(',') ?? ''}`,
-    w,
-    h,
-    (ctx) => {
-      const dpr = ui.sprites.dpr;
-      const c = document.createElement('canvas');
-      c.width = Math.ceil(w * dpr);
-      c.height = Math.ceil(h * dpr);
-      const cx = c.getContext('2d')!;
-      cx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawBrushHead(cx, kind, w, h, { ink: opts.ink, load, scale: opts.scale });
-      if (sh) {
-        ctx.shadowOffsetX = sh[0];
-        ctx.shadowOffsetY = sh[1];
-        ctx.shadowBlur = sh[2] * 2;
-        ctx.shadowColor = `rgb(0 0 0 / ${sh[3]})`;
-      }
-      ctx.drawImage(c, 0, 0, w, h);
-    },
-    sh ? 14 : 0,
-  );
+  const cacheKey = `brush|${kind.id}|${w.toFixed(1)}x${h.toFixed(1)}|${ink}|${load}|${opts.scale ?? 1}|${sh?.join(',') ?? ''}`;
+  const draw = (ctx: CanvasRenderingContext2D) => {
+    const dpr = ui.sprites.dpr;
+    const c = document.createElement('canvas');
+    c.width = Math.ceil(w * dpr);
+    c.height = Math.ceil(h * dpr);
+    const cx = c.getContext('2d')!;
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawBrushHead(cx, kind, w, h, { ink: opts.ink, load, scale: opts.scale });
+    if (sh) {
+      ctx.shadowOffsetX = sh[0];
+      ctx.shadowOffsetY = sh[1];
+      ctx.shadowBlur = sh[2] * 2;
+      ctx.shadowColor = `rgb(0 0 0 / ${sh[3]})`;
+    }
+    ctx.drawImage(c, 0, 0, w, h);
+  };
+  const pad = sh ? 14 : 0;
+  return opts.slot ? ui.sprites.getSlotted(opts.slot, cacheKey, w, h, draw, pad) : ui.sprites.get(cacheKey, w, h, draw, pad);
 }
 
 /** The rubber as it lies among the brushes. */

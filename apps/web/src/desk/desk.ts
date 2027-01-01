@@ -104,6 +104,9 @@ export function deskLayout(w: number, h: number, buttons: number): DeskLayout {
 const now = () => performance.now() / 1000;
 /** How many round buttons the header row holds before the title. */
 const HEADER_BUTTONS = 9;
+/** Wait after the last stroke before autosaving, and the longest edits may go unsaved while writing continuously. */
+const AUTOSAVE_DEBOUNCE_MS = 10_000;
+const AUTOSAVE_MAX_WAIT_MS = 60_000;
 
 /** A bowl drawn into the shared canvas. */
 class BowlDrawable {
@@ -144,6 +147,7 @@ export class DeskScreen {
   private closing = false;
   private saveFailed: 'close' | 'replay' | null = null;
   private saveTimer = 0;
+  private dirtySince = 0;
   loaded = false;
   /** False while the sheet is still flying in from the gallery: the desk lies bare until it lands. */
   showSheet = true;
@@ -444,7 +448,10 @@ export class DeskScreen {
         console.warn('Ink export failed', e);
         return false;
       }
-      if (!exp) return false;
+      if (!exp) {
+        if (this.dirtySince !== 0) this.dirtySince = Date.now();
+        return false;
+      }
       const work = this.artwork;
       const saved: Artwork = {
         ...work,
@@ -463,10 +470,14 @@ export class DeskScreen {
           this.inkDirty = false;
           this.metaDirty = false;
           this.thumbDirty = false;
+          this.dirtySince = 0;
+        } else {
+          this.dirtySince = Date.now();
         }
         return true;
       } catch (e) {
         console.warn('Ink not saved', e);
+        if (this.dirtySince !== 0) this.dirtySince = Date.now();
         return false;
       }
     }
@@ -488,10 +499,14 @@ export class DeskScreen {
         if (this.editGen === gen) {
           this.metaDirty = false;
           this.thumbDirty = false;
+          this.dirtySince = 0;
+        } else {
+          this.dirtySince = Date.now();
         }
         return true;
       } catch (e) {
         console.warn('Metadata not saved', e);
+        if (this.dirtySince !== 0) this.dirtySince = Date.now();
         return false;
       }
     }
@@ -500,7 +515,12 @@ export class DeskScreen {
 
   private scheduleAutosave() {
     clearTimeout(this.saveTimer);
-    if (!this.ephemeral) this.saveTimer = window.setTimeout(this.autosave, 10_000);
+    if (!this.ephemeral) {
+      const t = Date.now();
+      if (this.dirtySince === 0) this.dirtySince = t;
+      const remaining = Math.max(0, AUTOSAVE_MAX_WAIT_MS - (t - this.dirtySince));
+      this.saveTimer = window.setTimeout(this.autosave, Math.min(AUTOSAVE_DEBOUNCE_MS, remaining));
+    }
     this.hooks.invalidate();
   }
 
@@ -532,6 +552,7 @@ export class DeskScreen {
     this.inkDirty = false;
     this.metaDirty = false;
     this.thumbDirty = false;
+    this.dirtySince = 0;
     clearTimeout(this.saveTimer);
     this.paper.setPlacingCopybook(false);
     this.hooks.invalidate();
@@ -553,6 +574,7 @@ export class DeskScreen {
     this.inkDirty = false;
     this.metaDirty = false;
     this.thumbDirty = false;
+    this.dirtySince = 0;
     clearTimeout(this.saveTimer);
     this.resetting = null;
     this.hooks.invalidate();
@@ -561,7 +583,7 @@ export class DeskScreen {
   /** Saves once the hand has been off the sheet a while; never in the middle of a stroke. */
   private autosave = () => {
     if (this.disposed || this.ephemeral) return;
-    if (this.paper.writing) this.saveTimer = window.setTimeout(this.autosave, 2000);
+    if (this.paper.writing) this.saveTimer = window.setTimeout(this.autosave, 1000);
     else void this.save();
   };
 
@@ -1197,6 +1219,7 @@ export class DeskScreen {
         load: selected ? this.shownBrushLoad : 0,
         scale: L.scale,
         shadow: selected ? [5, 10, 7, 0.45] : [2, 3, 2.5, 0.5],
+        slot: `dock.brush.${kind.id}`,
       });
       ui.sprite(`${key}.head`, sprite, x0 + 10 + nameW + 9, cy - headH / 2);
       const rect = { x: x0, y, w, h };

@@ -682,27 +682,30 @@ export class ArtworkStore {
       .catch(() => {})
       .then(async () => {
         if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
-        const puts: [string, Blob][] = [];
-        const deletes: string[] = [];
-        if (thumbnail) puts.push([`${id}/thumb`, thumbnail]);
-        if (recording) puts.push([`${id}/strokes`, await compress(new TextEncoder().encode(encodeRecording(recording)))]);
-        else deletes.push(`${id}/strokes`);
-        puts.push([`${id}/ink`, await compress(ink)]);
-        if (fine) puts.push([`${id}/fine`, await compress(fine)]);
-        else deletes.push(`${id}/fine`);
+        try {
+          const puts: [string, Blob][] = [];
+          const deletes: string[] = [];
+          if (thumbnail) puts.push([`${id}/thumb`, thumbnail]);
+          if (recording) puts.push([`${id}/strokes`, await compress(new TextEncoder().encode(encodeRecording(recording)))]);
+          else deletes.push(`${id}/strokes`);
+          puts.push([`${id}/ink`, await compress(ink)]);
+          if (fine) puts.push([`${id}/fine`, await compress(fine)]);
+          else deletes.push(`${id}/fine`);
 
-        if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
-        const record = this.works.find((w) => w.id === id) ?? updated;
-        if (host.db.saveWork) {
-          await host.db.saveWork(record, puts, deletes);
-        } else {
-          for (const [k, b] of puts) await this.putBlob(k, b);
-          if (deletes.length) await host.db.deleteBlobs(deletes);
-          await this.put('works', record);
-        }
-        if (this.pendingInk.get(id)?.seq === seq) {
-          this.pendingInk.delete(id);
-          this.saveChain.delete(id);
+          if (this.pendingInk.get(id)?.seq !== seq || !this.works.some((w) => w.id === id)) return;
+          const record = this.works.find((w) => w.id === id) ?? updated;
+          if (host.db.saveWork) {
+            await host.db.saveWork(record, puts, deletes);
+          } else {
+            for (const [k, b] of puts) await this.putBlob(k, b);
+            if (deletes.length) await host.db.deleteBlobs(deletes);
+            await this.put('works', record);
+          }
+        } finally {
+          if (this.pendingInk.get(id)?.seq === seq) {
+            this.pendingInk.delete(id);
+            this.saveChain.delete(id);
+          }
         }
       });
     this.saveChain.set(id, run);
