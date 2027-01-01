@@ -243,7 +243,11 @@ final class WritingStage {
             return x1 > x0 && y1 > y0 ? MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
         }
         // Many small pieces, over each other for the most part, are more than the sheet itself.
-        if whole || (scissors ?? []).reduce(0, { $0 + $1.width * $1.height }) >= sheet.width * sheet.height { scissors = nil }
+        if whole {
+            scissors = nil
+        } else if let rects = scissors {
+            scissors = PaperRenderer.mergeScissors(rects, wholeArea: sheet.width * sheet.height)
+        }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = sheet
         pass.colorAttachments[0].loadAction = scissors == nil ? .clear : .load

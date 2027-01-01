@@ -1759,23 +1759,13 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
             let x1 = min(dw, Int((rect.x + Float(b.x1) * sx).rounded(.up)) + 2), y1 = min(dh, Int((rect.y + Float(b.y1) * sy).rounded(.up)) + 2)
             return x1 > x0 && y1 > y0 ? MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
         }
-        if scissors.count > 1 {
-            // Drop any rect wholly covered by another so overlapping wet and gold areas are not shaded twice.
-            var kept: [MTLScissorRect] = []
-            kept.reserveCapacity(scissors.count)
-            for (i, a) in scissors.enumerated() {
-                let ax1 = a.x + a.width, ay1 = a.y + a.height
-                let covered = scissors.enumerated().contains { j, b in
-                    if i == j { return false }
-                    let bx1 = b.x + b.width, by1 = b.y + b.height
-                    if b.x <= a.x && b.y <= a.y && bx1 >= ax1 && by1 >= ay1 {
-                        return (b.x < a.x || b.y < a.y || bx1 > ax1 || by1 > ay1) || j < i
-                    }
-                    return false
-                }
-                if !covered { kept.append(a) }
+        if !scissors.isEmpty {
+            if let merged = PaperRenderer.mergeScissors(scissors, wholeArea: dw * dh) {
+                scissors = merged
+            } else {
+                needsFull = true
+                scissors.removeAll(keepingCapacity: true)
             }
-            scissors = kept
         }
         // Nothing on screen changed: the simulation still moves on, but there is no picture to
         // draw or present, and what is on screen stays.

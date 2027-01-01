@@ -498,7 +498,7 @@ fragment float cast_cover_frag(FSOut in [[stage_in]],
                                sampler smp [[sampler(0)]],
                                constant CastU &u [[buffer(0)]]) {
     float2 ratio = float2(wetT.get_width(), wetT.get_height()) * u.grid.zw;
-    int taps = clamp(int(ceil(max(ratio.x, ratio.y) * 0.5)), 1, 16);
+    int taps = clamp(int(ceil(max(ratio.x, ratio.y) * 0.5)), 1, 8);
     float cover = 0.0;
     for (int j = 0; j < taps; j++) {
         for (int i = 0; i < taps; i++) {
@@ -517,13 +517,16 @@ fragment float cast_cover_frag(FSOut in [[stage_in]],
 fragment float cast_blur_frag(FSOut in [[stage_in]], texture2d<float> src [[texture(0)]],
                               sampler smp [[sampler(0)]], constant CastU &u [[buffer(0)]]) {
     float2 uv = in.pos.xy * u.grid.zw;
-    float sum = 0.0, whole = 0.0;
+    float inv2s2 = 0.5 / max(u.blur.z * u.blur.z, 1e-4);
+    float sum = src.sample(smp, uv).r, whole = 1.0;
     int reach = int(u.blur.w);
-    for (int i = -reach; i <= reach; i++) {
-        float2 p = uv + float(i) * u.blur.xy;
-        float w = exp(-0.5 * float(i * i) / max(u.blur.z * u.blur.z, 1e-4));
-        whole += w;
-        if (all(p >= 0.0) && all(p <= 1.0)) sum += w * src.sample(smp, p).r;
+    for (int i = 1; i <= reach; i++) {
+        float w = exp(-float(i * i) * inv2s2);
+        whole += 2.0 * w;
+        float2 d = float(i) * u.blur.xy;
+        float2 p1 = uv + d, p2 = uv - d;
+        if (all(p1 >= 0.0) && all(p1 <= 1.0)) sum += w * src.sample(smp, p1).r;
+        if (all(p2 >= 0.0) && all(p2 <= 1.0)) sum += w * src.sample(smp, p2).r;
     }
     return sum / whole;
 }
@@ -873,7 +876,9 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
         if (all(q >= 0.0) && all(q <= 1.0)) {
             float most = max(density.r, max(density.g, density.b)), least = min(density.r, min(density.g, density.b));
             float hidden = smoothstep(0.3, 0.95, 1.0 - exp(-1.6 * most)) * (most - least) / max(most, 1e-4);
-            col *= 1.0 - u.cast.z * castT.sample(smp, q).r * (1.0 - hidden);
+            float2 edge = 2.0 / float2(castT.get_width(), castT.get_height());
+            float2 inside = smoothstep(0.0, edge, q) * smoothstep(0.0, edge, 1.0 - q);
+            col *= 1.0 - u.cast.z * castT.sample(smp, q).r * inside.x * inside.y * (1.0 - hidden);
         }
     }
     col *= through;

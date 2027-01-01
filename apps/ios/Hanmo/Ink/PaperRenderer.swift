@@ -427,11 +427,15 @@ final class PaperRenderer {
     }
     /// The ink's shape on a grid over the sheet: as it is, blurred across, and blurred both ways.
     private struct CastMaps {
-        let cover: MTLTexture, half: MTLTexture, soft: MTLTexture
+        let cover: MTLTexture
+        var half: MTLTexture?
+        var soft: MTLTexture?
         /// What it was blurred by, in sheet pixels.
         var sigma: Float
         /// None of it is up to date.
         var whole = true
+        /// `cover` is up to date, only `half`/`soft` need re-blurring.
+        var reblur = false
     }
     private var castMaps: CastMaps?
     /// Where the ink has changed since.
@@ -1618,7 +1622,7 @@ final class PaperRenderer {
         if steps == maxSteps { simClock = 0 }
         // Wet ink creeps, slowly: its shadow follows it a few times a second, and once more when it is dry.
         castTick += 1
-        if cast != nil, castTick % 6 == 0 { for box in liveRects() { castStale(box) } }
+        if let cast, cast.strength > 0, castTick % 6 == 0 { for box in liveRects() { castStale(box) } }
         if steps > 0 {
             if !encodeWetTiles(into: cb, steps: steps) {
                 // Raster steps do not grow the group mask. Keep using this path
@@ -1766,16 +1770,54 @@ final class PaperRenderer {
     /// The blur's sigma in sheet pixels: half its radius, as elsewhere.
     private var castSigma: Float { Float(max(0, cast?.blur ?? 0)) * pxPerCM / 2 }
 
+    /// Collapses overlapping or touching scissor rects so no pixel is shaded twice.
+    /// Returns nil when the merged area is already at least `wholeArea`, signalling a full redraw.
+    static func mergeScissors(_ input: [MTLScissorRect], wholeArea: Int? = nil) -> [MTLScissorRect]? {
+        guard !input.isEmpty else { return [] }
+        guard input.count > 1 else {
+            if let wholeArea, input[0].width * input[0].height >= wholeArea { return nil }
+            return input
+        }
+        var rects = input
+        var merged = true
+        while merged {
+            merged = false
+            var i = 0
+            while i < rects.count {
+                var a = rects[i]
+                var j = i + 1
+                while j < rects.count {
+                    let b = rects[j]
+                    let ax1 = a.x + a.width, ay1 = a.y + a.height
+                    let bx1 = b.x + b.width, by1 = b.y + b.height
+                    if a.x <= bx1 && b.x <= ax1 && a.y <= by1 && b.y <= ay1 {
+                        let x0 = min(a.x, b.x), y0 = min(a.y, b.y)
+                        let x1 = max(ax1, bx1), y1 = max(ay1, by1)
+                        a = MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+                        rects[i] = a
+                        rects.remove(at: j)
+                        merged = true
+                    } else {
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        if let wholeArea, rects.reduce(0, { $0 + $1.width * $1.height }) >= wholeArea { return nil }
+        return rects
+    }
+
     /// The ink inside `box` has changed, and its shadow with it; nil for all of the sheet's.
     private func castStale(_ box: Box?) {
-        guard castMaps != nil else { return }
+        guard castMaps != nil, castMaps?.whole != true else { return }
         // Many small places are more trouble than the sheet itself.
         if let box, castBoxes.count < 64 { castBoxes.append(box) } else { castMaps?.whole = true }
     }
 
     /// What has to be drawn again where the ink inside `box` has changed: with its shadow, if it has one.
     func reach(of box: Box) -> Box {
-        guard cast != nil else { return box }
+        guard let cast, cast.strength > 0 else { return box }
         let off = castOffset, spread = 3 * castSigma + 4
         return (min(box.x0, Int((Float(box.x0) + off.x - spread).rounded(.down))), min(box.y0, Int((Float(box.y0) + off.y - spread).rounded(.down))),
                 max(box.x1, Int((Float(box.x1) + off.x + spread).rounded(.up))), max(box.y1, Int((Float(box.y1) + off.y + spread).rounded(.up))))
@@ -1783,38 +1825,54 @@ final class PaperRenderer {
 
     /// Brings the blurred shape of the ink up to date where the ink has changed. Nil without a shadow.
     private func encodeCast(into cb: MTLCommandBuffer) -> MTLTexture? {
-        guard cast != nil, let castCoverPSO, let castBlurPSO, !wet.isEmpty, let fine else { return nil }
-        // The softer it is, the coarser the grid that holds it: the blur is a few cells wide at any radius.
-        let sigma = castSigma, cell = max(1, sigma / 2.5)
+        guard let cast, cast.strength > 0, let castCoverPSO, let castBlurPSO, !wet.isEmpty, let fine else { return nil }
+        // Quantize the grid stride to powers of two (1…16) so dragging the blur slider does not
+        // reallocate GPU textures on every frame, while keeping the blur kernel compact.
+        let sigma = castSigma, needsBlur = sigma >= 0.25
+        let rawCell = max(1, sigma / 2.5)
+        var cell: Float = 1
+        while cell < 16 && cell < rawCell { cell *= 2 }
         let gw = max(1, Int((Float(width) / cell).rounded(.up))), gh = max(1, Int((Float(height) / cell).rounded(.up)))
         if castMaps?.cover.width != gw || castMaps?.cover.height != gh {
-            guard let cover = makeTexture(.r8Unorm, gw, gh, storage: .private), let half = makeTexture(.r8Unorm, gw, gh, storage: .private),
+            guard let cover = makeTexture(.r8Unorm, gw, gh, storage: .private) else {
+                castMaps = nil
+                return nil
+            }
+            castMaps = CastMaps(cover: cover, sigma: sigma)
+        } else if castMaps?.sigma != sigma {
+            castMaps?.sigma = sigma
+            castMaps?.reblur = true
+        }
+        if needsBlur, castMaps?.half == nil || castMaps?.soft == nil {
+            guard let half = makeTexture(.r8Unorm, gw, gh, storage: .private),
                   let soft = makeTexture(.r8Unorm, gw, gh, storage: .private) else {
                 castMaps = nil
                 return nil
             }
-            castMaps = CastMaps(cover: cover, half: half, soft: soft, sigma: sigma)
-        } else if castMaps?.sigma != sigma {
-            castMaps?.sigma = sigma
-            castMaps?.whole = true
+            castMaps?.half = half
+            castMaps?.soft = soft
+            castMaps?.reblur = true
         }
         guard let maps = castMaps else { return nil }
         let size = SIMD2(Float(gw), Float(gh)), scale = size / SIMD2(Float(width), Float(height))
         let sigmas = sigma * scale
         let reach = SIMD2(Int((3 * sigmas.x).rounded(.up)), Int((3 * sigmas.y).rounded(.up)))
-        /// The cells under the changed ink, and as many more round them.
-        func cells(_ more: SIMD2<Int>) -> [MTLScissorRect] {
-            if maps.whole { return [MTLScissorRect(x: 0, y: 0, width: gw, height: gh)] }
-            return castBoxes.compactMap { b in
+        let fullGrid = [MTLScissorRect(x: 0, y: 0, width: gw, height: gh)]
+        /// The cells under the changed ink, and as many more round them, merged to avoid overdraw.
+        func cells(_ more: SIMD2<Int>, full: Bool) -> [MTLScissorRect] {
+            if full { return fullGrid }
+            let raw: [MTLScissorRect] = castBoxes.compactMap { b in
                 let x0 = max(0, Int(Float(b.x0) * scale.x) - 1 - more.x), y0 = max(0, Int(Float(b.y0) * scale.y) - 1 - more.y)
                 let x1 = min(gw, Int(Float(b.x1) * scale.x) + 2 + more.x), y1 = min(gh, Int(Float(b.y1) * scale.y) + 2 + more.y)
                 return x1 > x0 && y1 > y0 ? MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
             }
+            return Self.mergeScissors(raw, wholeArea: gw * gh) ?? fullGrid
         }
         func pass(_ pso: MTLRenderPipelineState, to target: MTLTexture, from sources: [MTLTexture], blur: SIMD4<Float>, _ areas: [MTLScissorRect]) {
+            let isWhole = areas.count == 1 && areas[0].x == 0 && areas[0].y == 0 && areas[0].width == gw && areas[0].height == gh
             let rp = MTLRenderPassDescriptor()
             rp.colorAttachments[0].texture = target
-            rp.colorAttachments[0].loadAction = maps.whole ? .dontCare : .load
+            rp.colorAttachments[0].loadAction = isWhole ? .dontCare : .load
             rp.colorAttachments[0].storeAction = .store
             guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
             var u = CastUniforms(grid: SIMD4(size.x, size.y, 1 / size.x, 1 / size.y), blur: blur)
@@ -1828,15 +1886,25 @@ final class PaperRenderer {
             }
             enc.endEncoding()
         }
-        let changed = cells(.zero)
+        let changed = cells(.zero, full: maps.whole)
         if !changed.isEmpty {
             pass(castCoverPSO, to: maps.cover, from: [wet[cur], dry[cur], fine, fineStroke ?? emptyFineTex], blur: .zero, changed)
-            pass(castBlurPSO, to: maps.half, from: [maps.cover], blur: SIMD4(1 / size.x, 0, sigmas.x, Float(reach.x)), cells(SIMD2(reach.x, 0)))
-            pass(castBlurPSO, to: maps.soft, from: [maps.half], blur: SIMD4(0, 1 / size.y, sigmas.y, Float(reach.y)), cells(reach))
+        }
+        let result: MTLTexture
+        if needsBlur, let half = maps.half, let soft = maps.soft {
+            let blurWhole = maps.whole || maps.reblur
+            if blurWhole || !changed.isEmpty {
+                pass(castBlurPSO, to: half, from: [maps.cover], blur: SIMD4(1 / size.x, 0, sigmas.x, Float(reach.x)), cells(SIMD2(reach.x, 0), full: blurWhole))
+                pass(castBlurPSO, to: soft, from: [half], blur: SIMD4(0, 1 / size.y, sigmas.y, Float(reach.y)), cells(reach, full: blurWhole))
+            }
+            result = soft
+        } else {
+            result = maps.cover
         }
         castMaps?.whole = false
+        castMaps?.reblur = false
         castBoxes.removeAll(keepingCapacity: true)
-        return maps.soft
+        return result
     }
 
     /// Draws the ink's cover into `target`, a coarse grid laid over the whole sheet, inside
