@@ -147,7 +147,7 @@ struct PlaybackView: View {
         SharePage(preview: blank, working: job != nil, progress: progress,
                   cancel: job.map { job in { job.cancel() } }, failed: failed,
                   scene: PreviewScene(base: layout, desk: wood, things: tools, marked: marked, scheme: scheme, apron: apron, player: player,
-                                      effectArea: effect == nil ? nil : layout.effectArea),
+                                      effectArea: effect?.isLaid == true ? layout.effectArea : nil),
                   motion: ClipMotion(light: lit, snow: nil, seconds: 1, fps: 30, sheet: layout.size, canvas: layout.canvas,
                                      alone: !onSomething, endless: true, sample: step != nil),
                   transport: ReplayBar(player: player, clock: player.clock),

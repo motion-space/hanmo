@@ -3,16 +3,24 @@ import Metal
 import UIKit
 import simd
 
-/// 特效 of a work: what happens on its strokes without being part of its ink: snow, moss, or both.
+/// 特效 of a work: what happens on its strokes, or behind them, without being part of its ink: snow,
+/// moss, a shadow, or any of them together.
 struct SheetEffect: Equatable {
     /// 0…1: how big the snow falls; nil for none.
     var snow: Double?
     /// How the moss is set to grow; nil for none.
     var moss: MossEffect?
 
-    /// Nil where there is neither.
-    init?(snow: Double?, moss: MossEffect?) {
-        guard snow != nil || moss != nil else { return nil }
+    /// 投影 of the ink; nil for none. It is drawn with the sheet, under its ink: see `PaperRenderer.cast`.
+    var cast: CastShadow?
+
+    /// Something lies on the sheet, for `SheetEffects` to draw over it.
+    var isLaid: Bool { snow != nil || moss != nil }
+
+    /// Nil where there is nothing.
+    init?(snow: Double?, moss: MossEffect?, cast: CastShadow?) {
+        guard snow != nil || moss != nil || cast != nil else { return nil }
+        self.cast = cast
         self.snow = snow
         self.moss = moss
         // How far it has grown is no part of how it is set.

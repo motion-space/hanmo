@@ -190,6 +190,10 @@ final class DeskSession: ObservableObject {
     @Published var moss: MossEffect {
         didSet { persist() }
     }
+    /// 特效：投影. How the shadow last fell, as `snowSize`.
+    @Published var shadow: CastShadow {
+        didSet { persist() }
+    }
     /// Bumped when the water is changed, to wake the bowl.
     @Published var waterEpoch = 0
 
@@ -213,6 +217,7 @@ final class DeskSession: ObservableObject {
         eraserSize = defaults.object(forKey: "eraserSize") as? Double ?? 1.6
         snowSize = defaults.object(forKey: "snowSize") as? Double ?? 0.45
         moss = defaults.data(forKey: "moss").flatMap { try? JSONDecoder().decode(MossEffect.self, from: $0) } ?? MossEffect()
+        shadow = defaults.data(forKey: "castShadow").flatMap { try? JSONDecoder().decode(CastShadow.self, from: $0) } ?? CastShadow()
         brushState.sensitivity = Float(pressure)
         brushState.stabilizer = Float(stabilizer)
         brushState.kind = brush
@@ -261,6 +266,7 @@ final class DeskSession: ObservableObject {
         defaults.set(eraserSize, forKey: "eraserSize")
         defaults.set(snowSize, forKey: "snowSize")
         if let data = try? JSONEncoder().encode(moss) { defaults.set(data, forKey: "moss") }
+        if let data = try? JSONEncoder().encode(shadow) { defaults.set(data, forKey: "castShadow") }
         if let data = try? JSONEncoder().encode(ink) { defaults.set(data, forKey: "ink") }
     }
 }

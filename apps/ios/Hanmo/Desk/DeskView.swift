@@ -432,7 +432,7 @@ struct DeskView: View {
     }
 
     private var effectsPanel: some View {
-        EffectsPanel(session: session, snow: $artwork.snow, moss: $artwork.moss, preview: { canvas.setEffect($0) }).panelBackground(scrolls: true)
+        EffectsPanel(session: session, snow: $artwork.snow, moss: $artwork.moss, shadow: $artwork.shadow, preview: { canvas.setEffect($0) }).panelBackground(scrolls: true)
     }
 
     private func tallButton(_ label: LocalizedStringKey, _ symbol: Icon, enabled: Bool = true, width: CGFloat = 46, action: @escaping () -> Void) -> some View {
@@ -715,7 +715,7 @@ struct DeskView: View {
         } else {
             SharePanel(canvas: canvas, title: artwork.title, hasGuides: artwork.guide.style != .none,
                        hasCopybook: artwork.copybook?.isHidden == false && canvas.hasCopybookImage,
-                       snowSize: artwork.snow?.size, mossy: artwork.moss != nil, desk: desk, session: session, paper: artwork.paper,
+                       snowSize: artwork.snow?.size, mossy: artwork.moss != nil, casting: artwork.shadow != nil, desk: desk, session: session, paper: artwork.paper,
                        sheet: ExportMark.Sheet(artwork))
         }
     }

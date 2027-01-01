@@ -15,6 +15,7 @@ enum CoupletPictures {
         renderer.resize(width: size.width, height: size.height, detail: Float(screenPxPerCM / size.pxPerCM))
         renderer.pxPerCM = Float(size.pxPerCM)
         renderer.guide = work.guide
+        renderer.cast = work.shadow
         if let decor = work.printedDecor {
             renderer.setDecorImage(DecorPainter.image(decor, widthCM: work.widthCM, heightCM: work.heightCM,
                                                       layout: work.guide.layout(widthCM: work.widthCM, heightCM: work.heightCM),
@@ -146,7 +147,7 @@ struct CoupletSharePanel: View {
             sizes[role] = CGSize(width: sheet.widthCM, height: sheet.heightCM)
             guard pictures[role] == nil else { continue }
             pictures[role] = sheet.id == current.id
-                ? canvas.picture(guides: look.guides, paper: look.paper, maxSide: 900)
+                ? canvas.picture(guides: look.guides, paper: look.paper, cast: true, maxSide: 900)
                 : CoupletPictures.picture(sheet, store: store, guides: look.guides, paper: look.paper, maxSide: 900)
         }
         drawn[look] = pictures
@@ -183,7 +184,7 @@ struct CoupletSharePanel: View {
                 sizes[role] = CGSize(width: sheet.widthCM, height: sheet.heightCM)
                 guard roles.contains(role) else { continue }
                 pictures[role] = sheet.id == current.id
-                    ? canvas.picture(guides: guides, paper: paper)
+                    ? canvas.picture(guides: guides, paper: paper, cast: true)
                     : CoupletPictures.picture(sheet, store: store, guides: guides, paper: paper, maxSide: 6000)
                 await Task.yield()
             }

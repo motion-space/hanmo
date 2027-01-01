@@ -83,7 +83,11 @@ final class WritingStage {
     }
 
     func setEffect(_ wanted: SheetEffect?) {
-        guard let wanted else { return effect = nil }
+        if renderer.cast != wanted?.cast {
+            renderer.cast = wanted?.cast
+            whole = true
+        }
+        guard let wanted, wanted.isLaid else { return effect = nil }
         if effect == nil {
             effect = SheetEffects(device: renderer.device)
             // A playback is over in seconds: at the desk's pace the moss would hardly be up by then.
@@ -228,6 +232,7 @@ final class WritingStage {
         painted += 1
         var boxes = boxes
         if drying { boxes += renderer.wetRects }
+        boxes = boxes.map(renderer.reach)
         self.boxes.removeAll(keepingCapacity: true)
         touched.removeAll(keepingCapacity: true)
         guard whole || !boxes.isEmpty else { return false }
@@ -238,7 +243,11 @@ final class WritingStage {
             return x1 > x0 && y1 > y0 ? MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
         }
         // Many small pieces, over each other for the most part, are more than the sheet itself.
-        if whole || (scissors ?? []).reduce(0, { $0 + $1.width * $1.height }) >= sheet.width * sheet.height { scissors = nil }
+        if whole {
+            scissors = nil
+        } else if let rects = scissors {
+            scissors = PaperRenderer.mergeScissors(rects, wholeArea: sheet.width * sheet.height)
+        }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = sheet
         pass.colorAttachments[0].loadAction = scissors == nil ? .clear : .load

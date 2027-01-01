@@ -461,6 +461,37 @@ extension MossEffect {
     }
 }
 
+/// 特效：投影, on a work: the shadow its ink throws on the paper behind it. Lengths are on the paper,
+/// so it is the same shadow however large the sheet is shown.
+struct CastShadow: Codable, Hashable {
+    /// How soft its edge is, in centimetres: 0 is as sharp as the ink.
+    var blur = 0.4
+    /// Which way it falls, in degrees clockwise from the right: 45 is down and to the right.
+    var angle = 45.0
+    /// How far it falls from the ink, in centimetres.
+    var distance = 0.4
+    /// How dark it is where it is whole: 0 cannot be seen, 1 is black.
+    var strength = 0.45
+
+    static let blurs = 0.0...2.0
+    static let angles = 0.0...360.0
+    static let distances = 0.0...3.0
+    static let strengths = 0.0...1.0
+}
+
+extension CastShadow {
+    /// What a work was saved without is as it is for a new one.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init()
+        func within(_ range: ClosedRange<Double>, _ value: Double) -> Double { min(range.upperBound, max(range.lowerBound, value)) }
+        blur = within(Self.blurs, try c.decodeIfPresent(Double.self, forKey: .blur) ?? blur)
+        angle = within(Self.angles, try c.decodeIfPresent(Double.self, forKey: .angle) ?? angle)
+        distance = within(Self.distances, try c.decodeIfPresent(Double.self, forKey: .distance) ?? distance)
+        strength = within(Self.strengths, try c.decodeIfPresent(Double.self, forKey: .strength) ?? strength)
+    }
+}
+
 // MARK: - Artwork
 
 struct Artwork: Identifiable, Codable, Hashable {
@@ -494,14 +525,16 @@ struct Artwork: Identifiable, Codable, Hashable {
     var snow: SnowEffect?
     /// 特效：青苔 grows on the strokes, and shows in the thumbnail. With `snow`, the snow dusts it.
     var moss: MossEffect?
+    /// 特效：投影 of the strokes on the paper, in the thumbnail as well.
+    var shadow: CastShadow?
     /// 对联: this sheet is one of three that make one work.
     var couplet: CoupletPart?
     /// 装饰 of a sheet on its own; a couplet's is its spec's, the same on all its sheets.
     var decor: Decor?
 
     var paper: PaperKind { PaperKind.find(paperID) }
-    /// What there is on the strokes: snow, moss, or both; nil for neither.
-    var effect: SheetEffect? { SheetEffect(snow: snow?.size, moss: moss) }
+    /// What there is on the strokes and behind them: snow, moss, a shadow; nil for none.
+    var effect: SheetEffect? { SheetEffect(snow: snow?.size, moss: moss, cast: shadow) }
     /// How far it had come when the work was last put away.
     var effectFill: SheetEffect.Fill {
         get { SheetEffect.Fill(snow: snow?.fill, moss: moss?.fill) }

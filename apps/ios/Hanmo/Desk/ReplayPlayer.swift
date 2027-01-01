@@ -136,8 +136,10 @@ final class ReplayPlayer: NSObject, ObservableObject {
 
     func set(effect wanted: SheetEffect?) {
         stage?.setEffect(wanted)
-        effect.isHidden = wanted == nil
-        effectStale = wanted != nil
+        // A shadow alone is drawn with the sheet.
+        let laid = wanted?.isLaid == true
+        effect.isHidden = !laid
+        effectStale = laid
         wake()
     }
 

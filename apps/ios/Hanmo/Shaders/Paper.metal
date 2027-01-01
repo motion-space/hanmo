@@ -481,6 +481,56 @@ kernel void wet_tile_step(texture2d<float> wetT [[texture(0)]], texture2d<float>
     }
 }
 
+// MARK: 投影
+
+struct CastU {
+    float4 grid;   // the grid's size in cells, the same turned over
+    float4 blur;   // one step of the blur in uv.xy, sigma in cells, how far it reaches in cells
+};
+
+// How much ink covers each cell of a grid laid over the sheet, added up from the sheet's layers the
+// way the composite does. However coarse the grid is, no ink falls between the looks it takes.
+fragment float cast_cover_frag(FSOut in [[stage_in]],
+                               texture2d<float> wetT [[texture(0)]],
+                               texture2d<float> dryT [[texture(1)]],
+                               texture2d<float> fineT [[texture(2)]],
+                               texture2d<float> strokeT [[texture(3)]],
+                               sampler smp [[sampler(0)]],
+                               constant CastU &u [[buffer(0)]]) {
+    float2 ratio = float2(wetT.get_width(), wetT.get_height()) * u.grid.zw;
+    int taps = clamp(int(ceil(max(ratio.x, ratio.y) * 0.5)), 1, 8);
+    float cover = 0.0;
+    for (int j = 0; j < taps; j++) {
+        for (int i = 0; i < taps; i++) {
+            float2 uv = (in.pos.xy + (float2(i, j) + 0.5) / float(taps) - 0.5) * u.grid.zw;
+            float4 fine = fineT.sample(smp, uv), stroke = strokeT.sample(smp, uv);
+            float3 density = dryT.sample(smp, uv).rgb + wetT.sample(smp, uv).rgb * 1.12 + fine.rgb + stroke.rgb;
+            float peak = max(density.r, max(density.g, density.b));
+            // Gold and white are in the alpha of both.
+            cover += 1.0 - exp(-peak * 1.6 - abs(fine.a) - stroke.a);
+        }
+    }
+    return cover / float(taps * taps);
+}
+
+// One way of the blur, across or down. Past the sheet's edge there is no ink.
+fragment float cast_blur_frag(FSOut in [[stage_in]], texture2d<float> src [[texture(0)]],
+                              sampler smp [[sampler(0)]], constant CastU &u [[buffer(0)]]) {
+    float2 uv = in.pos.xy * u.grid.zw;
+    float inv2s2 = 0.5 / max(u.blur.z * u.blur.z, 1e-4);
+    float sum = src.sample(smp, uv).r, whole = 1.0;
+    int reach = int(u.blur.w);
+    for (int i = 1; i <= reach; i++) {
+        float w = exp(-float(i * i) * inv2s2);
+        whole += 2.0 * w;
+        float2 d = float(i) * u.blur.xy;
+        float2 p1 = uv + d, p2 = uv - d;
+        if (all(p1 >= 0.0) && all(p1 <= 1.0)) sum += w * src.sample(smp, p1).r;
+        if (all(p2 >= 0.0) && all(p2 <= 1.0)) sum += w * src.sample(smp, p2).r;
+    }
+    return sum / whole;
+}
+
 // MARK: Presenting the sheet
 
 struct CompU {
@@ -497,6 +547,7 @@ struct CompU {
     float4 guideGap;   // gap between cells uv.xy, decoration on (z), 斗方 diamond paper (w)
     float4 gold;       // gold or white on the sheet (0/1), sheet size in cm, the stroke in progress is white (0/1)
     float4 turn;       // how the sheet is turned from rest under the lights, a quaternion in its own axes (y down)
+    float4 cast;       // 投影: how far it falls from the ink, uv.xy; its strength (0 = none)
 };
 
 static float lineMask(float dist, float halfWidth) {
@@ -612,6 +663,7 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
                                texture2d<float> strokeT [[texture(4)]],
                                texture2d<float> copyT [[texture(5)]],
                                texture2d<float> decorT [[texture(6)]],
+                               texture2d<float> castT [[texture(7)]],
                                sampler smp [[sampler(0)]],
                                sampler mipSmp [[sampler(1)]],
                                constant CompU &u [[buffer(0)]]) {
@@ -814,6 +866,19 @@ fragment float4 composite_frag(FSOut in [[stage_in]],
             float beside = 0.5 * (2.0 - exp(-goldFilm(fineT, strokeT, smp, uv + off))
                                       - exp(-goldFilm(fineT, strokeT, smp, uv + off * 0.45)));
             col *= 1.0 - 0.42 * max(0.0, beside - gold);
+        }
+    }
+    if (u.cast.z > 0.0) {
+        // 投影: on the paper and what is printed on it, behind the ink. A colour hides it where it
+        // covers the paper, or it would turn muddy over its own shadow. Black has no need to, and
+        // would have a pale line round it if it did: its soft edge would hold the shadow off.
+        float2 q = uv - u.cast.xy;
+        if (all(q >= 0.0) && all(q <= 1.0)) {
+            float most = max(density.r, max(density.g, density.b)), least = min(density.r, min(density.g, density.b));
+            float hidden = smoothstep(0.3, 0.95, 1.0 - exp(-1.6 * most)) * (most - least) / max(most, 1e-4);
+            float2 edge = 2.0 / float2(castT.get_width(), castT.get_height());
+            float2 inside = smoothstep(0.0, edge, q) * smoothstep(0.0, edge, 1.0 - q);
+            col *= 1.0 - u.cast.z * castT.sample(smp, q).r * inside.x * inside.y * (1.0 - hidden);
         }
     }
     col *= through;
