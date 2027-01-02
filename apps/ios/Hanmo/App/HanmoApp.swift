@@ -54,6 +54,8 @@ extension EnvironmentValues {
     /// clock and battery go by the bar of the page shown there, which is then to be so too,
     /// whatever the desk.
     @Entry var underPage: ColorScheme?
+    /// Set while a new user is going through the welcome: the works are not laid out under it.
+    @Entry var worksHeld = false
 }
 
 struct RootView: View {
@@ -91,6 +93,10 @@ struct RootView: View {
     @State private var welcoming = OnboardingView.wanted
     /// It is on one of its bare pages, not on the desk.
     @State private var welcomeBare = true
+    /// The works wait for the welcome to be nearly over. Under it they are not seen, and their
+    /// sheets' torn edges alone take over a hundred megabytes of textures, just when the welcome
+    /// needs the most for itself.
+    @State private var worksHeld = OnboardingView.wanted
     @Environment(\.colorScheme) private var scheme
 
     @Environment(\.requestReview) private var requestReview
@@ -100,6 +106,7 @@ struct RootView: View {
         ZStack {
             HomeTabs(frames: frames) { present($0) }
                 .environment(\.underPage, welcoming && welcomeBare ? scheme : nil)
+                .environment(\.worksHeld, worksHeld)
                 .environment(\.replayWelcome) { withAnimation(.easeOut(duration: 0.3)) { welcoming = true } }
                 // Not while a work is on its way to the desk or back: its desk takes no touches
                 // until its ink is down, and a touch would otherwise fall through to the gallery
@@ -124,7 +131,7 @@ struct RootView: View {
                 .allowsHitTesting(false)
                 .zIndex(2)
             if welcoming {
-                OnboardingView(onBare: { welcomeBare = $0 }) {
+                OnboardingView(onBare: { welcomeBare = $0 }, onHome: { worksHeld = false }) {
                     UserDefaults.standard.set(true, forKey: OnboardingView.seenKey)
                     welcoming = false
                     store.welcomed()

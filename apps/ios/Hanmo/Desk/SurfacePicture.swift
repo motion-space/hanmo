@@ -197,7 +197,7 @@ enum SurfacePicture {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { return nil }
-        let picture = UIImage(cgImage: image, scale: scale, orientation: .up)
+        let picture = UIImage(cgImage: image, scale: scale, orientation: .up).atLeastOneToAPoint
         cache.setObject(picture, forKey: key, cost: byteCount)
         return picture
     }
@@ -220,5 +220,15 @@ enum SurfacePicture {
         pipelines.updateValue(made, forKey: fragment)
         lock.unlock()
         return made
+    }
+}
+
+extension UIImage {
+    /// The same picture, for an `Image` that is stretched to a size of its own: iOS 17 throws on
+    /// one with less than a pixel to a point (it reads the scale as a whole number, and 0.8 as
+    /// none), which a small GIF's are.
+    var atLeastOneToAPoint: UIImage {
+        guard scale < 1, let cgImage else { return self }
+        return UIImage(cgImage: cgImage, scale: 1, orientation: imageOrientation)
     }
 }

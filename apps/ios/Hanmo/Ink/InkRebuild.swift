@@ -45,14 +45,15 @@ enum InkRebuild {
         }
         // Drying takes the last fifth of the bar.
         while !player.isFinished || player.clock < player.duration {
-            step(1.0 / 120.0)
+            // No run loop comes by here to let go of each step's buffers.
+            autoreleasepool { step(1.0 / 120.0) }
             if frames % 120 == 0 { progress?(0.8 * player.clock / max(player.duration, 0.01)) }
         }
         // Let every last drop settle and dry (step <= 1/30s so capillary steps are never dropped).
         let dryDT = 1.0 / 30.0
         var waited = 0.0
         while renderer.isWet, waited < 150 {
-            step(dryDT)
+            autoreleasepool { step(dryDT) }
             waited += dryDT
             if frames % 60 == 0 { progress?(0.8 + 0.2 * min(1, waited / 30)) }
         }

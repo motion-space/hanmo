@@ -846,6 +846,7 @@ enum Clip {
         // Drawn in points as large as the scene's own, for the light to be to it what it is there.
         let scale = CGFloat(max(width, height)) / 900
         let size = CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+        let still = still.atLeastOneToAPoint
         for i in 0..<count {
             guard !Task.isCancelled else { return false }
             let part = Double(i) / Double(count)

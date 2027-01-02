@@ -271,11 +271,15 @@ static float feltAlong(float x, float length, float side, float corner) {
 // The felt's edge, laid round a mat of any size: `edge` is a render of a square mat `shape.y`
 // a side with `shape.x` of desk around it (design/desk-tools/felt.py), its corners `shape.z`
 // long. `size` is the mat's, which lies `shape.x` in from the edges of the view this is drawn in.
-[[ stitchable ]] half4 feltEdge(float2 pos, half4 color, float2 size, float3 shape, texture2d<half> edge) {
+static half4 feltSquare(float2 pos, half4 color, float2 size, float3 shape, texture2d<half> edge) {
     constexpr sampler still(address::clamp_to_edge, filter::linear);
     float2 p = pos - shape.x;
     float2 q = float2(feltAlong(p.x, size.x, shape.y, shape.z), feltAlong(p.y, size.y, shape.y, shape.z));
     return edge.sample(still, (q + shape.x) / (shape.y + 2.0 * shape.x)) * color.a;
+}
+
+[[ stitchable ]] half4 feltEdge(float2 pos, half4 color, float2 size, float3 shape, texture2d<half> edge) {
+    return feltSquare(pos, color, size, shape, edge);
 }
 
 // Where along a rendered side a point `x` reads on a side of `length` whose ends are rounded
@@ -298,7 +302,7 @@ static float feltBetween(float x, float length, float r0, float r1, float side, 
 // side's edge is carried on round the corner along the arc (the render read on past the side's
 // end, the other way round, so that it meets itself), and half way round it gives way to the
 // edge of the side it is turning into, which is lit as that side is.
-[[ stitchable ]] half4 feltEdgeRound(float2 pos, half4 color, float2 size, float3 shape, float4 radii, texture2d<half> edge) {
+static half4 feltRound(float2 pos, half4 color, float2 size, float3 shape, float4 radii, texture2d<half> edge) {
     constexpr sampler still(address::clamp_to_edge, filter::linear);
     float2 p = pos - shape.x;
     float side = shape.y, deep = shape.y * 0.5;
@@ -339,6 +343,19 @@ static float feltBetween(float x, float length, float r0, float r1, float side, 
     half4 ca = edge.sample(still, (a + shape.x) / whole);
     half4 cb = edge.sample(still, (b + shape.x) / whole);
     return mix(ca, cb, half(share)) * color.a;
+}
+
+[[ stitchable ]] half4 feltEdgeRound(float2 pos, half4 color, float2 size, float3 shape, float4 radii, texture2d<half> edge) {
+    return feltRound(pos, color, size, shape, radii, edge);
+}
+
+// The same, of a mat of which only a band is drawn, `down` from its top: what is there is as it
+// is in the whole of it.
+[[ stitchable ]] half4 feltEdgeBand(float2 pos, half4 color, float2 size, float3 shape, float4 radii, float down, texture2d<half> edge) {
+    return feltRound(float2(pos.x, pos.y + down), color, size, shape, radii, edge);
+}
+[[ stitchable ]] half4 feltEdgeSquareBand(float2 pos, half4 color, float2 size, float3 shape, float down, texture2d<half> edge) {
+    return feltSquare(float2(pos.x, pos.y + down), color, size, shape, edge);
 }
 
 // A grey picture in two colours: its darks `low`, its lights `high`. For a cloth woven of two
