@@ -133,7 +133,7 @@ vec3 hairCoord(vec2 p) {
   float ka = bend * a, kl = 1.0 - bend * l;
   float h = length(vec2(ka, kl));
   // (1 - h) / bend, written so as not to lose the small difference.
-  return vec3(atan(ka, kl) / bend, (2.0 * l - bend * (l * l + a * a)) / (1.0 + h), h);
+  return vec3(h < 1e-5 ? 0.0 : atan(ka, kl) / bend, (2.0 * l - bend * (l * l + a * a)) / (1.0 + h), h);
 }
 
 // Set by stampContact: how far inside the footprint the pixel is, and how loaded its hair.

@@ -173,7 +173,7 @@ static float3 hairCoord(Stamp s, float2 p) {
     float ka = bend * a, kl = 1.0 - bend * l;
     float h = length(float2(ka, kl));
     // (1 - h) / bend, written so as not to lose the small difference.
-    return float3(atan2(ka, kl) / bend, (2.0 * l - bend * (l * l + a * a)) / (1.0 + h), h);
+    return float3(h < 1e-5 ? 0.0 : atan2(ka, kl) / bend, (2.0 * l - bend * (l * l + a * a)) / (1.0 + h), h);
 }
 
 // How much of the footprint actually touches the paper at this pixel.
