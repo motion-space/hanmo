@@ -5,6 +5,15 @@ func sha256Hex(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+/// How far along the ink being written from recordings is, 0…1, by work. Apart from the store, and
+/// watched only by what shows it: it is told many times a second, and a store that changed as often
+/// had the whole gallery gone over each time and its felt drawn again, faster than a GPU busy with
+/// the ink could be done with the last. The textures waiting for it came to gigabytes.
+@MainActor
+final class InkProgress: ObservableObject {
+    @Published fileprivate(set) var done: [UUID: Double] = [:]
+}
+
 /// File-backed library of works: `Documents/works/<id>/{meta.json, ink.bin, fine.bin, strokes.bin, thumb.jpg}`.
 @MainActor
 final class ArtworkStore: ObservableObject {
@@ -14,9 +23,11 @@ final class ArtworkStore: ObservableObject {
     @Published private(set) var presets: [SheetPreset] = []
     /// Freshly rendered thumbnails, so the gallery does not wait for the file to land.
     @Published private(set) var thumbnails: [UUID: UIImage] = [:]
-    /// Works whose ink is still being written from their recording, and how far along each is.
-    /// They cannot be opened until it is done.
-    @Published private(set) var preparing: [UUID: Double] = [:]
+    /// Works whose ink is still being written from their recording. They cannot be opened until it
+    /// is done.
+    @Published private(set) var preparing: Set<UUID> = []
+    /// How far along each of them is.
+    let inkProgress = InkProgress()
 
     /// Where syncing with iCloud stands, for the gallery to show.
     @Published private(set) var cloudState = CloudSync.State.off
@@ -32,6 +43,8 @@ final class ArtworkStore: ObservableObject {
     private var memoryWarningObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var preparingInk = false
+    /// The welcome is not over yet, and no ink is written under it.
+    private var inkHeld = OnboardingView.wanted
 
     private struct PendingInk {
         var seq: UInt64
@@ -66,7 +79,7 @@ final class ArtworkStore: ObservableObject {
         load()
         // On a first launch the samples' ink is written by playing their recordings on the GPU,
         // which the welcome's own drawing would stutter under: that waits until it is over.
-        if !OnboardingView.wanted { prepareInk() }
+        prepareInk()
         cloud.onState = { [weak self] state in self?.cloudState = state }
         cloud.onLocalChange = { [weak self] in self?.reload() }
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -157,9 +170,10 @@ final class ArtworkStore: ObservableObject {
         thumbnails[id] = nil
         loaded[id] = nil
         update(fresh)
-        preparing[id] = 0
+        preparing.insert(id)
         await rebuildInk(for: fresh)
-        preparing[id] = nil
+        preparing.remove(id)
+        inkProgress.done[id] = nil
         // New ink, for syncing to send on to the other devices.
         inkLanded(id, hashes: computeWorkHashes(id))
         return works.first { $0.id == id }
@@ -854,14 +868,16 @@ final class ArtworkStore: ObservableObject {
     /// The ink is not on disk but the recording can write it again. The sample works come with
     /// their recordings only, and get their ink this way.
     private func needsInkRebuild(_ work: Artwork) -> Bool {
-        pendingInk[work.id] == nil && preparing[work.id] == nil
+        pendingInk[work.id] == nil && !preparing.contains(work.id)
             && !FileManager.default.fileExists(atPath: inkURL(work.id).path)
             && (loadRecording(for: work)?.isReplayable ?? false)
     }
 
     /// The welcome has been seen through: what was put off for it starts now.
     func welcomed() {
-        if OnboardingView.wanted { prepareInk() }
+        guard inkHeld else { return }
+        inkHeld = false
+        prepareInk()
     }
 
     /// Writes the ink of every work that has a recording but no ink yet, newest first, one at a
@@ -869,20 +885,21 @@ final class ArtworkStore: ObservableObject {
     private func prepareInk() {
         // One run at a time: each rebuild takes a renderer of its own. Works that arrive
         // meanwhile are picked up when this run ends.
-        guard !preparingInk else { return }
+        guard !preparingInk, !inkHeld else { return }
         let waiting = works.filter(needsInkRebuild)
         guard !waiting.isEmpty else { return }
         preparingInk = true
         var tokens: [UUID: UInt64] = [:]
         for work in waiting {
-            preparing[work.id] = 0
+            preparing.insert(work.id)
             tokens[work.id] = cloud.beginWriting(work.id)
         }
         let writeTokens = tokens
         Task {
             for work in waiting {
                 await rebuildInk(for: work)
-                preparing[work.id] = nil
+                preparing.remove(work.id)
+                inkProgress.done[work.id] = nil
                 if let token = writeTokens[work.id] {
                     cloud.endWriting(work.id, token: token)
                 }
@@ -908,7 +925,7 @@ final class ArtworkStore: ObservableObject {
             let result = InkRebuild.run(recording, paper: paper, guide: guide, widthCM: widthCM, heightCM: heightCM,
                                         detail: detail) { p in
                 Task { @MainActor in
-                    if weakSelf?.preparing[id] != nil { weakSelf?.preparing[id] = p }
+                    if let store = weakSelf, store.preparing.contains(id) { store.inkProgress.done[id] = p }
                 }
             }
             // Deleted meanwhile: leave no stray files behind.

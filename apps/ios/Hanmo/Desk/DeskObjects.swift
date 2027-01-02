@@ -317,9 +317,17 @@ struct FeltMat: View {
 
 /// One mat of felt of any height. A layer over some 2700 points tall is not drawn at all, so a
 /// longer mat is laid in lengths, each a mat with its ends cut off where the next takes it up.
-struct LongFeltMat: View {
+/// Each is drawn in bands, and only those on the screen or about to be: a band is drawn by way of
+/// several textures of its size, and a whole gallery's felt at once took 400 MB on an iPad.
+struct LongFeltMat: View, Equatable {
+    /// Laid anew only for this: a picture given to a shader is never the same as the last, so felt
+    /// gone over again is drawn again, whatever it was that changed in the page it is in.
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.radius == b.radius && a.whole == b.whole }
+
     /// How round its two upper corners are cut; square as the render's where 0.
     var radius: CGFloat = 0
+    /// Laid in the one length however tall, as a `FeltMat` is, and only drawn in bands.
+    var whole = false
 
     /// The rendered edge's corner, and what lies between two of them, which is read over and over
     /// along a side, every other time the other way round (`feltEdge` in Surfaces.metal): two
@@ -330,10 +338,15 @@ struct LongFeltMat: View {
     /// Room for the edge's own straying and the shadow it throws.
     private static let margin: CGFloat = 30
 
+    @State private var near = Bands.first
+    @CurrentFelt private var felt
+
     private struct Length: Identifiable {
         let id: Int
         /// Where the mat it is cut from begins and how tall that is, and what is kept of it.
         var top, height, from, to: CGFloat
+        /// It is cut from the first of them, which has the head's corners.
+        var first = false
     }
 
     private func lengths(_ height: CGFloat) -> [Length] {
@@ -341,7 +354,7 @@ struct LongFeltMat: View {
         let head = radius > 0 ? radius : Self.corner
         var cut: CGFloat = 0
         var all: [Length] = []
-        while height - cut > Self.run * 1.5 {
+        while !whole, height - cut > Self.run * 1.5 {
             let first = all.isEmpty
             let next = first ? head + Self.run : cut + Self.run
             let top = first ? 0 : cut - Self.corner
@@ -355,17 +368,46 @@ struct LongFeltMat: View {
         return all
     }
 
-    var body: some View {
-        GeometryReader { geo in
-            ForEach(lengths(geo.size.height)) { part in
-                FeltMat(radii: part.id == 0 && radius > 0 ? RectangleCornerRadii(topLeading: radius, topTrailing: radius) : nil,
-                        shift: part.top.truncatingRemainder(dividingBy: FeltFill.tile))
-                    .frame(width: geo.size.width, height: part.height)
-                    .clipShape(Band(top: part.from - part.top, bottom: part.to - part.top, out: Self.margin))
-                    .offset(y: part.top)
+    /// The bands of every length that are on the screen or near it.
+    private func bands(_ height: CGFloat) -> [Length] {
+        var all: [Length] = []
+        var id = 0
+        for part in lengths(height) {
+            for cut in Bands.cuts(from: part.from, to: part.to) {
+                if cut.upperBound >= near.lowerBound, cut.lowerBound <= near.upperBound {
+                    all.append(Length(id: id, top: part.top, height: part.height, from: cut.lowerBound, to: cut.upperBound, first: part.id == 0))
+                }
+                id += 1
             }
         }
+        return all
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ForEach(bands(geo.size.height)) { part in
+                let radii = part.first && radius > 0 ? RectangleCornerRadii(topLeading: radius, topTrailing: radius) : nil
+                if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Felt-mask") != nil {
+                    band(part, of: geo.size, radii)
+                } else {
+                    FeltMat(radii: radii, shift: part.top.truncatingRemainder(dividingBy: FeltFill.tile))
+                        .frame(width: geo.size.width, height: part.height)
+                        .clipShape(Band(top: part.from - part.top, bottom: part.to - part.top, out: Self.margin))
+                        .offset(y: part.top)
+                }
+            }
+        }
+        .modifier(Bands.Near(near: $near))
         .allowsHitTesting(false)
+    }
+
+    /// One band, as `FeltMat` has it, and nothing drawn of the length it is cut from but this.
+    @available(iOS 17, *)
+    private func band(_ part: Length, of size: CGSize, _ radii: RectangleCornerRadii?) -> some View {
+        // The wool runs a little out past where the mat is taken to end, and its picture is laid
+        // over and over from there.
+        EdgeBand(picture: "Felt", size: CGSize(width: size.width, height: part.height), top: part.top, from: part.from, to: part.to,
+                 foot: size.height, out: 4, tile: FeltFill.tile, radii: radii) { FeltFill(color: felt.rgb) }
     }
 
     private struct Band: Shape {
@@ -373,6 +415,83 @@ struct LongFeltMat: View {
         func path(in rect: CGRect) -> Path {
             Path(CGRect(x: rect.minX - out, y: rect.minY + top, width: rect.width + 2 * out, height: bottom - top))
         }
+    }
+}
+
+/// What is too tall to be drawn all at once, and is drawn in bands: only those on the screen or
+/// about to be. Cut out of the same sheet, they are the same picture to the last thread.
+enum Bands {
+    /// How tall one is.
+    private static let tall: CGFloat = 296
+    /// How far off the screen one is laid already, scrolled toward.
+    private static let ahead: CGFloat = 400
+    /// What is laid before it is known where the screen is.
+    static let first: ClosedRange<CGFloat> = 0...1400
+
+    static func cuts(from: CGFloat, to: CGFloat) -> [ClosedRange<CGFloat>] {
+        var all: [ClosedRange<CGFloat>] = []
+        var from = from
+        // The first begins above the sheet, with its edge: cut level with the others all the same.
+        var next = max(0, from) + tall
+        while from < to {
+            // None so narrow that it is only a sliver.
+            let end = to - next < tall / 2 ? to : next
+            all.append(from...end)
+            from = end
+            next = end + tall
+        }
+        return all
+    }
+
+    /// Tells what of a view is on the screen or near it, in steps of a band: it is not laid anew
+    /// for every point it is scrolled.
+    struct Near: ViewModifier {
+        @Binding var near: ClosedRange<CGFloat>
+
+        func body(content: Content) -> some View {
+            content.onGeometryChange(for: ClosedRange<CGFloat>.self) { geo in
+                // All of it, where it is in nothing that scrolls.
+                guard let seen = geo.bounds(of: .scrollView) else { return 0...max(0, geo.size.height) }
+                let low = ((seen.minY - ahead) / tall).rounded(.down) * tall
+                return low...max(low, ((seen.maxY + ahead) / tall).rounded(.up) * tall)
+            } action: { near = $0 }
+        }
+    }
+}
+
+/// One band of a sheet with a rendered edge, and nothing drawn of the sheet but this.
+@available(iOS 17, *)
+private struct EdgeBand<Fill: View>: View {
+    /// Whose edge: "Felt" or "Page".
+    let picture: String
+    /// The sheet's, and where its top is, where the band begins and ends, and where all of it does.
+    let size: CGSize
+    let top, from, to, foot: CGFloat
+    /// How far past the sheet's end its fill runs, and how tall the picture is that the fill lays
+    /// over and over.
+    let out, tile: CGFloat
+    let radii: RectangleCornerRadii?
+    var corner: CGFloat = RenderedEdge.feltCorner
+    @ViewBuilder let fill: Fill
+
+    var body: some View {
+        let margin = RenderedEdge.margin
+        let laid = -out + max(0, ((from + out) / tile).rounded(.down)) * tile
+        Color.clear
+            .frame(width: size.width + 2 * margin, height: to - from)
+            .overlay(alignment: .topLeading) {
+                fill
+                    .frame(width: size.width + 2 * out, height: max(0, min(to, foot + out) - laid))
+                    .offset(x: margin - out, y: laid - from)
+            }
+            .clipped()
+            .mask { edge("-mask") }
+            .overlay { edge("-shade") }
+            .offset(x: -margin, y: from)
+    }
+
+    private func edge(_ part: String) -> some View {
+        RenderedEdge.band(picture + part, of: size, radii: radii, corner: corner, down: from - top)
     }
 }
 
@@ -393,6 +512,18 @@ struct RenderedEdge: View {
     var corner: CGFloat = Self.feltCorner
     /// The page's: its render has a flaw by one corner that reaches further than that.
     static let page: CGFloat = 70
+
+    /// A band of the edge of a mat of a size, `down` from the mat's top, with the margin at either side.
+    static func band(_ picture: String, of size: CGSize, radii: RectangleCornerRadii?, corner: CGFloat, down: CGFloat) -> some View {
+        let shape = Shader.Argument.float3(margin, side, corner), down = Shader.Argument.float(down + margin)
+        let shader = if let r = radii {
+            ShaderLibrary.feltEdgeBand(.float2(size), shape, .float4(r.topLeading, r.topTrailing, r.bottomTrailing, r.bottomLeading),
+                                       down, .image(Image(picture)))
+        } else {
+            ShaderLibrary.feltEdgeSquareBand(.float2(size), shape, down, .image(Image(picture)))
+        }
+        return Rectangle().fill(.black).colorEffect(shader)
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -470,13 +601,37 @@ private struct PagePaper: View {
     let dark: Bool
     /// How round its corners are.
     let radius: CGFloat
+    @State private var near = Bands.first
 
     /// Darker than the dark felt it lies on, and as warm as the white one.
     private static let night = Color(red: 0.112, green: 0.108, blue: 0.102)
 
     var body: some View {
+        if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Page-mask") != nil {
+            let radii = RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
+            GeometryReader { geo in
+                ForEach(Array(Bands.cuts(from: -RenderedEdge.margin, to: geo.size.height + RenderedEdge.margin).enumerated()), id: \.offset) { _, cut in
+                    if cut.upperBound >= near.lowerBound, cut.lowerBound <= near.upperBound {
+                        // The edge strays a little out past where the sheet is taken to end.
+                        EdgeBand(picture: "Page", size: geo.size, top: 0, from: cut.lowerBound, to: cut.upperBound, foot: geo.size.height,
+                                 out: 2, tile: Self.tile, radii: radii) { sheet }
+                    }
+                }
+            }
+            .modifier(Bands.Near(near: $near))
+        } else {
+            sheet
+                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .shadow(color: .black.opacity(dark ? 0.5 : 0.3), radius: 5, y: 3)
+        }
+    }
+
+    /// How tall the picture of its tooth lies.
+    private static let tile: CGFloat = UIImage(named: "Desk-matte").map { $0.size.height * 0.22 } ?? 256
+
+    private var sheet: some View {
         let paper = PaperKind.presets[0]
-        let sheet = ZStack {
+        return ZStack {
             Rectangle().fill(dark ? Self.night : paper.tint.color)
             // The tooth of the paper, as on the sheets in the tray.
             if let tooth = UIImage(named: "Desk-matte"), let picture = tooth.cgImage {
@@ -486,18 +641,6 @@ private struct PagePaper: View {
             }
         }
         .compositingGroup()
-        if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Page-mask") != nil {
-            let radii = RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
-            sheet
-                // The edge strays a little out past where the sheet is taken to end.
-                .padding(-2)
-                .mask { RenderedEdge(picture: "Page-mask", radii: radii) }
-                .overlay { RenderedEdge(picture: "Page-shade", radii: radii) }
-        } else {
-            sheet
-                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .shadow(color: .black.opacity(dark ? 0.5 : 0.3), radius: 5, y: 3)
-        }
     }
 }
 
@@ -551,7 +694,7 @@ struct OnDeskSheet: ViewModifier {
             .padding(.top, topPad)
             .padding(.bottom, bottomPad)
             .background(alignment: .top) {
-                FeltMat()
+                LongFeltMat(whole: true).equatable()
                     .padding(.horizontal, narrow ? -60 : 0)
                     .frame(height: fixedHeight.map { $0 + topPad + bottomPad + Self.run + 100 })
                     .padding(.bottom, fixedHeight == nil ? -Self.run - 100 : 0)

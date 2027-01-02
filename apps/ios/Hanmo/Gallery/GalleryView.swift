@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// 作品集：每件作品是一张摊在桌上的纸，可以收进文件夹。
@@ -49,6 +50,7 @@ struct GalleryView: View {
     @State private var headingGone = false
     private var feltScheme: ColorScheme { felt.isLight ? .light : .dark }
     @Environment(\.underPage) private var underPage
+    @Environment(\.worksHeld) private var worksHeld
     /// What the status bar goes by: it is over the desk until the felt is scrolled up under it.
     private var statusScheme: ColorScheme { !asked.columned && scrolled ? feltScheme : desk.isLight ? .light : .dark }
     private var scheme: ColorScheme { asked.columned ? (desk.isLight ? .light : .dark) : feltScheme }
@@ -147,7 +149,9 @@ struct GalleryView: View {
 
     @ViewBuilder
     private var content: some View {
-        if shownWorks.isEmpty && shownFolders.isEmpty {
+        if worksHeld {
+            Color.clear
+        } else if shownWorks.isEmpty && shownFolders.isEmpty {
             VStack(spacing: 14) {
                 Text(folder == nil ? "案上无纸" : "文件夹是空的")
                     .font(.system(size: 26, weight: .semibold, design: .serif))
@@ -187,7 +191,7 @@ struct GalleryView: View {
     /// The felt: its head just takes in the name carved in it, with its corners cut round, and it
     /// runs on past the last work, off the foot of the screen, however few there are.
     private var mat: some View {
-        LongFeltMat(radius: 28)
+        LongFeltMat(radius: 28).equatable()
             // Out to the screen's edge but for a little: the bar's buttons stand on it whole.
             .padding(.horizontal, compact || asked.wide ? 5 : 20)
             .padding(.top, matTop)
@@ -449,11 +453,11 @@ struct GalleryView: View {
                     }
                 }
                 .overlay {
-                    if let progress = store.preparing[work.id] {
-                        PreparingVeil(progress: progress)
+                    if store.preparing.contains(work.id) {
+                        PreparingVeil(ink: store.inkProgress, id: work.id)
                     }
                 }
-                .animation(.easeOut(duration: 0.3), value: store.preparing[work.id] == nil)
+                .animation(.easeOut(duration: 0.3), value: store.preparing.contains(work.id))
                 // In the waterfall the sheet takes the column's width and its own height.
                 .frame(height: waterfall ? nil : 210)
             // The caption stays with its card and folds away, rather than being left behind.
@@ -477,7 +481,7 @@ struct GalleryView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             // Its ink is still being written.
-            guard store.preparing[work.id] == nil else { return }
+            guard !store.preparing.contains(work.id) else { return }
             if selecting {
                 if selected { selection.remove(work.id) } else { selection.insert(work.id) }
             } else {
@@ -491,7 +495,7 @@ struct GalleryView: View {
         }
         .contextMenu {
             // Not until its ink is down.
-            if store.preparing[work.id] == nil {
+            if !store.preparing.contains(work.id) {
                 Button {
                     newTitle = work.title
                     renaming = work
@@ -1013,23 +1017,69 @@ private struct SampleMark: View {
     }
 }
 
+/// How far along a work's ink is, as a ring filling up. Core Animation's own, and it listens for
+/// itself: with SwiftUI's, every frame of its filling had the felt under the works drawn again,
+/// just while the GPU was busy with the ink.
+private struct InkRing: UIViewRepresentable {
+    let ink: InkProgress
+    let id: UUID
+
+    func makeUIView(context: Context) -> Ring {
+        let ring = Ring()
+        ring.watching = ink.$done.map { [id] in $0[id] ?? 0 }.removeDuplicates().sink { [weak ring] in ring?.fill($0) }
+        return ring
+    }
+    func updateUIView(_ ring: Ring, context: Context) {}
+
+    final class Ring: UIView {
+        var watching: AnyCancellable?
+        private let track = CAShapeLayer(), part = CAShapeLayer()
+
+        init() {
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+            for (line, alpha) in [(track, 0.12), (part, 0.6)] {
+                line.fillColor = nil
+                line.strokeColor = UIColor.black.withAlphaComponent(alpha).cgColor
+                line.lineWidth = 3
+                line.lineCap = .round
+                layer.addSublayer(line)
+            }
+            part.strokeEnd = 0.03
+        }
+        @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // From the top, clockwise.
+            let path = UIBezierPath(arcCenter: CGPoint(x: bounds.midX, y: bounds.midY), radius: min(bounds.width, bounds.height) / 2,
+                                    startAngle: -.pi / 2, endAngle: 1.5 * .pi, clockwise: true).cgPath
+            for line in [track, part] {
+                line.frame = bounds
+                line.path = path
+            }
+        }
+
+        func fill(_ share: Double) {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.3)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
+            part.strokeEnd = max(0.03, share)
+            CATransaction.commit()
+        }
+    }
+}
+
 /// Over a sample whose ink is still being written from its recording.
 private struct PreparingVeil: View {
-    let progress: Double
+    let ink: InkProgress
+    let id: UUID
 
     var body: some View {
         ZStack {
             Rectangle().fill(.white.opacity(0.55))
             VStack(spacing: 8) {
-                ZStack {
-                    Circle().stroke(.black.opacity(0.12), lineWidth: 3)
-                    Circle()
-                        .trim(from: 0, to: max(0.03, progress))
-                        .stroke(.black.opacity(0.6), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(.linear(duration: 0.3), value: progress)
-                }
-                .frame(width: 26, height: 26)
+                InkRing(ink: ink, id: id).frame(width: 26, height: 26)
                 Text("铺墨中")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.black.opacity(0.6))

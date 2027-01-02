@@ -15,8 +15,12 @@ struct OnboardingView: View {
     /// Told whether the page that is up is a bare one, or the desk itself: the clock and battery
     /// go by the bar of the home underneath, which is as light as the desk is.
     let onBare: (Bool) -> Void
+    /// Told when the home underneath is to be made ready: it is about to be uncovered.
+    let onHome: () -> Void
     let done: () -> Void
 
+    /// The last of the sheet is done with, and the home is being made ready.
+    @State private var homing = false
     /// The sample works have come up behind the word: before it is all written.
     @State private var walled = false
     /// The word is written, and the seal is coming down under it.
@@ -504,19 +508,24 @@ struct OnboardingView: View {
     /// Past the sheet: what was written on it is the first work in the library. Someone who has
     /// Pro already goes straight in; anyone else is shown what it is first.
     private func offer() {
-        guard page == .trial || page == .replay, peel == nil, !leaving else { return }
+        guard page == .trial || page == .replay, peel == nil, !leaving, !homing else { return }
         written?.keep(in: store)
         under = false
         stage.clear()
         stage.tools = nil
+        homing = true
         if pro.isPro {
-            leave()
+            // A moment for the home to be drawn under this one.
+            onHome()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: leave)
         } else {
-            turn {
+            let took = turn {
                 page = .pro
                 written = nil
                 offered = true
             }
+            // Once the sheet's page is gone, and what it was drawn with.
+            DispatchQueue.main.asyncAfter(deadline: .now() + took, execute: onHome)
         }
     }
 

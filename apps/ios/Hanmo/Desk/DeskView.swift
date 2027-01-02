@@ -1221,7 +1221,7 @@ struct DeskView: View {
         ZStack {
             Color.black.opacity(0.35).ignoresSafeArea()
             VStack(spacing: 12) {
-                ProgressView(value: store.preparing[artwork.id] ?? 0)
+                ResetProgress(ink: store.inkProgress, id: artwork.id)
                     .frame(width: 180)
                 Text("正在恢复范例…")
                     .font(.system(size: 14, weight: .medium))
@@ -1638,4 +1638,12 @@ private struct BarTone: UIViewRepresentable {
             }
         }
     }
+}
+
+/// How far along a sample being put back as it came is.
+private struct ResetProgress: View {
+    @ObservedObject var ink: InkProgress
+    let id: UUID
+
+    var body: some View { ProgressView(value: ink.done[id] ?? 0) }
 }

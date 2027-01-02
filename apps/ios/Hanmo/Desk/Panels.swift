@@ -19,6 +19,7 @@ private struct PanelSection<Content: View>: View {
             }
             .font(.system(size: 13, design: .serif))
             .foregroundStyle(.secondary)
+            .leftOutUnseen()
             content
         }
     }
@@ -104,6 +105,7 @@ private struct SwatchGrid<Item: Identifiable, Swatch: View>: View where Item.ID 
                             }
                         }
                     }
+                    .leftOutUnseen()
                 }
             }
         }
@@ -1191,6 +1193,7 @@ private struct DishesChoices: View {
                             }
                         }
                     }
+                    .leftOutUnseen()
                 }
             }
             .blursAtFoot()

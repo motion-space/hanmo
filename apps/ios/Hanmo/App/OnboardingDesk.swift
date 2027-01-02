@@ -162,11 +162,36 @@ extension EnvironmentValues {
 extension View {
     /// Goes out of focus at the foot, where the panel this is in does. Only for what SwiftUI draws
     /// itself: a control of UIKit's, a segmented picker say, cannot be drawn through a shader.
+    /// It is drawn aside whole for that, as large as all that is drawn in it, in several textures:
+    /// what in it can be out of sight is to be `leftOutUnseen`.
     func blursAtFoot() -> some View { modifier(BlursAtFoot()) }
+
+    /// A row of something that `blursAtFoot`: not drawn while none of it, nor of its blur, is on the
+    /// screen. All the swatches drawn each time took enough memory for the system to kill the app
+    /// on a 3 GB iPad.
+    func leftOutUnseen() -> some View { modifier(LeftOutUnseen()) }
+}
+
+private struct LeftOutUnseen: ViewModifier {
+    @Environment(\.footBlur) private var blur
+
+    func body(content: Content) -> some View {
+        if blur != nil, Compat.shaderEffects {
+            content.visualEffect { view, proxy in
+                let seen = proxy.bounds(of: .named(FootBlur.space))
+                // Further than the blur carries anything.
+                let out = BlursAtFoot.radius * 2
+                let shown = seen.map { $0.maxY > -out && $0.minY < proxy.size.height + out } ?? true
+                return view.opacity(shown ? 1 : 0)
+            }
+        } else {
+            content
+        }
+    }
 }
 
 private struct BlursAtFoot: ViewModifier {
-    private static let radius: CGFloat = 18
+    static let radius: CGFloat = 18
     @Environment(\.footBlur) private var blur
 
     func body(content: Content) -> some View {
