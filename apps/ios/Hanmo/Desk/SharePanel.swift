@@ -850,21 +850,25 @@ enum Clip {
         for i in 0..<count {
             guard !Task.isCancelled else { return false }
             let part = Double(i) / Double(count)
-            let renderer = ImageRenderer(content: ZStack {
-                Image(uiImage: still).resizable()
-                if let snow { SnowFall(part: part, seconds: seconds, size: snow, short: 900 * sheetShort) }
-                if light { DeskLight(at: (part, seconds)) }
+            let frame: CGImage? = autoreleasepool {
+                let renderer = ImageRenderer(content: ZStack {
+                    Image(uiImage: still).resizable()
+                    if let snow { SnowFall(part: part, seconds: seconds, size: snow, short: 900 * sheetShort) }
+                    if light { DeskLight(at: (part, seconds)) }
+                }
+                .frame(width: size.width, height: size.height)
+                .clipped()
+                .environment(\.colorScheme, scheme))
+                renderer.scale = scale
+                renderer.isOpaque = true
+                guard var image = renderer.cgImage else { return nil }
+                // A hair over a whole pixel is rounded up to one more, which is empty: a dark line at the side.
+                if image.width > width || image.height > height {
+                    image = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: height)) ?? image
+                }
+                return image
             }
-            .frame(width: size.width, height: size.height)
-            .clipped()
-            .environment(\.colorScheme, scheme))
-            renderer.scale = scale
-            renderer.isOpaque = true
-            guard var frame = renderer.cgImage else { return false }
-            // A hair over a whole pixel is rounded up to one more, which is empty: a dark line at the side.
-            if frame.width > width || frame.height > height {
-                frame = frame.cropping(to: CGRect(x: 0, y: 0, width: width, height: height)) ?? frame
-            }
+            guard let frame else { return false }
             guard await each(i, frame) else { return false }
             progress(Double(i + 1) / Double(count))
             await Task.yield()

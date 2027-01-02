@@ -411,21 +411,28 @@ private struct InkRipple: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var start = Date()
+    @State private var visible = true
 
     /// Seconds from one ripple setting out to the next.
     private static let period = 4.2
 
     func body(content: Content) -> some View {
         if Compat.shaderEffects, !reduceMotion {
-            TimelineView(.animation) { context in
+            TimelineView(.animation(paused: !visible)) { context in
                 let t = context.date.timeIntervalSince(start).truncatingRemainder(dividingBy: Self.period)
+                let visible = visible
                 content.visualEffect { view, proxy in
                     view.layerEffect(
                         ShaderLibrary.inkRipple(.float2(proxy.size), .float2(-proxy.size.width * 0.12, proxy.size.height * 0.5),
                                                 .float(t), .float(5), .float(13), .float(3.2), .float(230)),
-                        maxSampleOffset: CGSize(width: 8, height: 8))
+                        maxSampleOffset: CGSize(width: 8, height: 8),
+                        isEnabled: visible)
                 }
             }
+            .onGeometryChange(for: Bool.self) { geo in
+                guard let seen = geo.bounds(of: .scrollView) else { return true }
+                return seen.maxY > 0 && seen.minY < geo.size.height
+            } action: { visible = $0 }
         } else {
             content
         }

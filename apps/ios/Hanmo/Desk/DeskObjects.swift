@@ -24,6 +24,9 @@ extension EnvironmentValues {
         get { self[SwatchKey.self] }
         set { self[SwatchKey.self] = newValue }
     }
+    /// Set inside a non-lazy scrolling gallery so off-screen cards drop their `RenderedEdge`
+    /// shader textures until they scroll near the viewport.
+    @Entry var deferTornEdge = false
 }
 
 /// A surface's picture laid in tiles over whatever it is given, one tile `width` points wide.
@@ -385,11 +388,14 @@ struct LongFeltMat: View, Equatable {
 
     var body: some View {
         GeometryReader { geo in
-            ForEach(bands(geo.size.height)) { part in
-                let radii = part.first && radius > 0 ? RectangleCornerRadii(topLeading: radius, topTrailing: radius) : nil
-                if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Felt-mask") != nil {
+            if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Felt-mask") != nil {
+                ForEach(bands(geo.size.height)) { part in
+                    let radii = part.first && radius > 0 ? RectangleCornerRadii(topLeading: radius, topTrailing: radius) : nil
                     band(part, of: geo.size, radii)
-                } else {
+                }
+            } else {
+                ForEach(lengths(geo.size.height)) { part in
+                    let radii = part.id == 0 && radius > 0 ? RectangleCornerRadii(topLeading: radius, topTrailing: radius) : nil
                     FeltMat(radii: radii, shift: part.top.truncatingRemainder(dividingBy: FeltFill.tile))
                         .frame(width: geo.size.width, height: part.height)
                         .clipShape(Band(top: part.from - part.top, bottom: part.to - part.top, out: Self.margin))
@@ -424,9 +430,9 @@ enum Bands {
     /// How tall one is.
     private static let tall: CGFloat = 296
     /// How far off the screen one is laid already, scrolled toward.
-    private static let ahead: CGFloat = 400
+    private static let ahead: CGFloat = 700
     /// What is laid before it is known where the screen is.
-    static let first: ClosedRange<CGFloat> = 0...1400
+    static let first: ClosedRange<CGFloat> = -30...1600
 
     static func cuts(from: CGFloat, to: CGFloat) -> [ClosedRange<CGFloat>] {
         var all: [ClosedRange<CGFloat>] = []
@@ -553,24 +559,32 @@ struct TornEdge: ViewModifier {
     /// The light and shade of it laid on again, this strongly: an edge that lifts more.
     var lift = 0.0
 
+    @Environment(\.deferTornEdge) private var deferEdge
+    @State private var near = false
+
     /// The edge strays in and out: drawn this far in, it takes a little off the picture all
     /// round and never runs out past it.
     private static let inset: CGFloat = 0.8
+    private static let ahead: CGFloat = 400
 
     func body(content: Content) -> some View {
-        if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Page-mask") != nil {
-            let radii = RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
-            content
-                .mask { RenderedEdge(picture: "Page-mask", radii: radii, scale: scale, corner: RenderedEdge.page).padding(Self.inset * scale) }
-                .overlay { RenderedEdge(picture: "Page-shade", radii: radii, scale: scale, corner: RenderedEdge.page).padding(Self.inset * scale).allowsHitTesting(false) }
-                .overlay {
-                    if lift > 0 { RenderedEdge(picture: "Page-shade", radii: radii, scale: scale, corner: RenderedEdge.page).padding(Self.inset * scale).opacity(lift).allowsHitTesting(false) }
-                }
-        } else {
-            content
-                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
+        let active = !deferEdge || near
+        Group {
+            if active, #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Page-mask") != nil {
+                let radii = RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
+                content
+                    .mask { RenderedEdge(picture: "Page-mask", radii: radii, scale: scale, corner: RenderedEdge.page).padding(Self.inset * scale) }
+                    .overlay { RenderedEdge(picture: "Page-shade", radii: radii, scale: scale, corner: RenderedEdge.page).padding(Self.inset * scale).allowsHitTesting(false) }
+                    .overlay {
+                        if lift > 0 { RenderedEdge(picture: "Page-shade", radii: radii, scale: scale, corner: RenderedEdge.page).padding(Self.inset * scale).opacity(lift).allowsHitTesting(false) }
+                    }
+            } else {
+                content
+                    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
+            }
         }
+        .modifier(ScrollNear(enabled: deferEdge, ahead: Self.ahead, near: $near))
     }
 }
 
@@ -578,19 +592,45 @@ struct TornEdge: ViewModifier {
 struct TornDiamond: ViewModifier {
     var scale: CGFloat = 1
 
+    @Environment(\.deferTornEdge) private var deferEdge
+    @State private var near = false
+
     func body(content: Content) -> some View {
-        if #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Page-mask") != nil {
-            content.mask {
-                GeometryReader { geo in
-                    let side = min(geo.size.width, geo.size.height) / 2.0.squareRoot()
-                    RenderedEdge(picture: "Page-mask", radii: RectangleCornerRadii(topLeading: 2, bottomLeading: 2, bottomTrailing: 2, topTrailing: 2), scale: scale, corner: RenderedEdge.page)
-                        .frame(width: side - 1.6 * scale, height: side - 1.6 * scale)
-                        .rotationEffect(.degrees(45))
-                        .frame(width: geo.size.width, height: geo.size.height)
+        let active = !deferEdge || near
+        Group {
+            if active, #available(iOS 17, *), Compat.shaderEffects, UIImage(named: "Page-mask") != nil {
+                content.mask {
+                    GeometryReader { geo in
+                        let side = min(geo.size.width, geo.size.height) / 2.0.squareRoot()
+                        RenderedEdge(picture: "Page-mask", radii: RectangleCornerRadii(topLeading: 2, bottomLeading: 2, bottomTrailing: 2, topTrailing: 2), scale: scale, corner: RenderedEdge.page)
+                            .frame(width: side - 1.6 * scale, height: side - 1.6 * scale)
+                            .rotationEffect(.degrees(45))
+                            .frame(width: geo.size.width, height: geo.size.height)
+                    }
                 }
+            } else {
+                content.clipShape(PaperOutline(diamond: true))
             }
+        }
+        .modifier(ScrollNear(enabled: deferEdge, ahead: 400, near: $near))
+    }
+}
+
+/// Tracks whether a view lies within `ahead` points of its enclosing scroll view's visible bounds.
+private struct ScrollNear: ViewModifier {
+    let enabled: Bool
+    let ahead: CGFloat
+    @Binding var near: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            let ahead = ahead
+            content.onGeometryChange(for: Bool.self) { geo in
+                guard let seen = geo.bounds(of: .scrollView) else { return true }
+                return seen.maxY > -ahead && seen.minY < geo.size.height + ahead
+            } action: { near = $0 }
         } else {
-            content.clipShape(PaperOutline(diamond: true))
+            content
         }
     }
 }

@@ -1214,8 +1214,11 @@ struct DeskPanel: View {
     let group: DeskGroup
     /// In a popover or a sheet, not on a page of its own.
     var inPanel = false
-    @Environment(\.footBlur) private var footBlur
     @State private var warmed = false
+    /// The group that was just dialled away from: keeps its foot blur active until its fade-out
+    /// finishes so its bottom edge does not snap sharp mid-transition.
+    @State private var fadingOut: DeskGroup?
+    @State private var fadeTask: Task<Void, Never>?
 
     var body: some View {
         // One laid over the other while it fades into it, kept warm as independent child views so
@@ -1234,7 +1237,7 @@ struct DeskPanel: View {
                         Color.clear.frame(height: 1)
                     }
                 }
-                .environment(\.footBlur, item == group ? footBlur : nil)
+                .environment(\.footBlurActive, item == group || item == fadingOut)
                 .opacity(item == group ? 1 : 0)
                 .animation(.easeOut(duration: 0.18), value: group)
                 .allowsHitTesting(item == group)
@@ -1242,6 +1245,20 @@ struct DeskPanel: View {
             }
         }
         .padding(20)
+        .onChange(of: group) { old, _ in
+            fadeTask?.cancel()
+            fadingOut = old
+            fadeTask = Task {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled else { return }
+                fadingOut = nil
+            }
+        }
+        .onDisappear {
+            fadeTask?.cancel()
+            fadeTask = nil
+            fadingOut = nil
+        }
         .task {
             guard !warmed else { return }
             await Task.yield()
