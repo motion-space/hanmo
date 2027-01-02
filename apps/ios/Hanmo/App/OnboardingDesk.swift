@@ -155,6 +155,9 @@ struct FootBlur: Equatable {
 extension EnvironmentValues {
     /// Set where a desk panel's swatches are to blur toward the foot.
     @Entry var footBlur: FootBlur?
+    /// Whether the foot blur shader is currently active for this subtree. Toggling this instead of
+    /// nilling `footBlur` keeps the view structure intact so switching groups does not rebuild grids.
+    @Entry var footBlurActive = true
     /// How much of a desk panel's width, at its right, what stands at its very top leaves free.
     @Entry var panelHeadInset: CGFloat = 0
 }
@@ -174,10 +177,13 @@ extension View {
 
 private struct LeftOutUnseen: ViewModifier {
     @Environment(\.footBlur) private var blur
+    @Environment(\.footBlurActive) private var active
 
     func body(content: Content) -> some View {
         if blur != nil, Compat.shaderEffects {
+            let active = active
             content.visualEffect { view, proxy in
+                guard active else { return view.opacity(0) }
                 let seen = proxy.bounds(of: .named(FootBlur.space))
                 // Further than the blur carries anything.
                 let out = BlursAtFoot.radius * 2
@@ -193,10 +199,12 @@ private struct LeftOutUnseen: ViewModifier {
 private struct BlursAtFoot: ViewModifier {
     static let radius: CGFloat = 18
     @Environment(\.footBlur) private var blur
+    @Environment(\.footBlurActive) private var active
 
     func body(content: Content) -> some View {
         if let blur, Compat.shaderEffects {
             let radius = Self.radius
+            let active = active
             content.visualEffect { view, proxy in
                 // Where the foot is, in what is scrolled.
                 let end = proxy.bounds(of: .named(FootBlur.space))?.maxY ?? .greatestFiniteMagnitude
@@ -204,11 +212,13 @@ private struct BlursAtFoot: ViewModifier {
                 return view
                     .layerEffect(
                         ShaderLibrary.footBlur(.float2(1, 0), from, to, .float(radius), .float(0)),
-                        maxSampleOffset: CGSize(width: radius, height: 0)
+                        maxSampleOffset: CGSize(width: radius, height: 0),
+                        isEnabled: active
                     )
                     .layerEffect(
                         ShaderLibrary.footBlur(.float2(0, 1), from, to, .float(radius), .float(0.45)),
-                        maxSampleOffset: CGSize(width: 0, height: radius)
+                        maxSampleOffset: CGSize(width: 0, height: radius),
+                        isEnabled: active
                     )
             }
         } else {

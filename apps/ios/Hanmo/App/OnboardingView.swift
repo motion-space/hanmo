@@ -256,8 +256,9 @@ struct OnboardingView: View {
                 .transition(.opacity)
         }
 
-        // Kept under the sheet's page too, as it was left, to be gone back to.
-        if page == .desk || page == .trial || page == .replay {
+        // Kept under the sheet's page too, as it was left, to be gone back to. Unmounted once
+        // replay begins so its warmed swatch panels do not sit in memory alongside PlaybackView.
+        if page == .desk || page == .trial {
             OnboardingDesk(safe: safe, stage: stage, next: write)
                 .environment(\.vesselPaused, page != .desk)
                 .opacity(page == .desk && !returning ? 1 : 0)
@@ -501,6 +502,7 @@ struct OnboardingView: View {
         // A moment for it to be drawn under this one.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             guard page == .trial, written != nil else { return }
+            stage.clear()
             turn { page = .replay }
         }
     }
@@ -517,7 +519,7 @@ struct OnboardingView: View {
         if pro.isPro {
             // A moment for the home to be drawn under this one.
             onHome()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: leave)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: leave)
         } else {
             let took = turn {
                 page = .pro
@@ -531,6 +533,9 @@ struct OnboardingView: View {
 
     private func leave() {
         guard !leaving else { return }
+        // Ensure the gallery is released even if Skip is tapped before the post-peel timer fires
+        // (e.g. under Reduce Motion, where `peel` is nil immediately).
+        onHome()
         fitting?.cancel()
         fitting = nil
         onBare(false)

@@ -173,6 +173,7 @@ struct GalleryView: View {
                     ForEach(shownFolders) { folderCard($0) }
                     ForEach(shownWorks) { card($0) }
                 }
+                .environment(\.deferTornEdge, true)
                 // The heading stands on the same side margins.
                 .padding(.horizontal, compact ? 16 : 40)
                 .padding(.top, 14 + headRoom)
@@ -1026,13 +1027,16 @@ private struct InkRing: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Ring {
         let ring = Ring()
-        ring.watching = ink.$done.map { [id] in $0[id] ?? 0 }.removeDuplicates().sink { [weak ring] in ring?.fill($0) }
+        ring.watch(ink, id: id)
         return ring
     }
-    func updateUIView(_ ring: Ring, context: Context) {}
+    func updateUIView(_ ring: Ring, context: Context) {
+        ring.watch(ink, id: id)
+    }
 
     final class Ring: UIView {
-        var watching: AnyCancellable?
+        private var watching: AnyCancellable?
+        private var watchedID: UUID?
         private let track = CAShapeLayer(), part = CAShapeLayer()
 
         init() {
@@ -1060,10 +1064,22 @@ private struct InkRing: UIViewRepresentable {
             }
         }
 
-        func fill(_ share: Double) {
+        func watch(_ ink: InkProgress, id: UUID) {
+            guard watchedID != id else { return }
+            watchedID = id
+            fill(ink.done[id] ?? 0, animated: false)
+            watching = ink.$done.dropFirst().map { [id] in $0[id] ?? 0 }.removeDuplicates().sink { [weak self] in
+                self?.fill($0, animated: true)
+            }
+        }
+
+        func fill(_ share: Double, animated: Bool) {
             CATransaction.begin()
-            CATransaction.setAnimationDuration(0.3)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
+            CATransaction.setDisableActions(!animated)
+            if animated {
+                CATransaction.setAnimationDuration(0.3)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
+            }
             part.strokeEnd = max(0.03, share)
             CATransaction.commit()
         }
