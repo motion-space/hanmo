@@ -245,6 +245,7 @@ struct CurrentFelt: DynamicProperty {
 struct Dish: Identifiable, Hashable {
     var id: String
     var name: String
+    var family: Family
     /// How far out the ink or water reaches, of the way from the middle to the rim: a little
     /// up the wall from the floor's edge. The paste lies as far.
     var pool: Float
@@ -257,26 +258,70 @@ struct Dish: Identifiable, Hashable {
     /// (see design/desk-dishes).
     var picture: String { "Dish-\(id)" }
 
-    static let standard = Dish(id: "ivory", name: "象牙白瓷", pool: 0.74)
+    /// What the dishes are sorted under where one is chosen, by how they are made.
+    enum Family: CaseIterable {
+        case glaze, effect, painted, border, stone
+
+        var name: LocalizedStringKey {
+            switch self {
+            case .glaze: "单色釉"
+            case .effect: "花釉"
+            case .painted: "彩绘"
+            case .border: "边饰"
+            case .stone: "陶石"
+            }
+        }
+    }
+
+    static let standard = Dish(id: "ivory", name: "象牙白瓷", family: .glaze, pool: 0.74)
+    /// Family by family, in the order they are shown.
     static let presets: [Dish] = [
         standard,
-        Dish(id: "crackle", name: "开片青瓷", pool: 0.78),
-        Dish(id: "tenmoku", name: "天目釉", pool: 0.80),
-        Dish(id: "zisha", name: "紫砂", pool: 0.84),
-        Dish(id: "bluestone", name: "青黑石", pool: 0.81, well: SIMD2(0.025, 0.02)),
-        Dish(id: "bamboo", name: "青花竹纹瓷", pool: 0.78),
-        Dish(id: "ru", name: "汝窑天青", pool: 0.78),
-        Dish(id: "persimmon", name: "柿红釉", pool: 0.79),
-        Dish(id: "jun", name: "钧瓷窑变", pool: 0.82),
-        Dish(id: "longquan", name: "龙泉梅子青", pool: 0.78),
-        Dish(id: "hare", name: "银兔毫", pool: 0.86),
-        Dish(id: "shino", name: "志野釉", pool: 0.78),
-        Dish(id: "jade", name: "羊脂白玉", pool: 0.84),
-        Dish(id: "taohe", name: "洮河青石", pool: 0.81, well: SIMD2(0.025, 0.02)),
-        Dish(id: "duanni", name: "黄金段泥", pool: 0.82),
-        Dish(id: "plum", name: "釉彩红梅", pool: 0.82),
-        Dish(id: "landscape", name: "青花山水", pool: 0.82),
-        Dish(id: "goldfish", name: "描金游鱼", pool: 0.82),
+        Dish(id: "ru", name: "汝窑天青", family: .glaze, pool: 0.78),
+        Dish(id: "longquan", name: "龙泉梅子青", family: .glaze, pool: 0.78),
+        Dish(id: "persimmon", name: "柿红釉", family: .glaze, pool: 0.79),
+        Dish(id: "rouge", name: "胭脂粉", family: .glaze, pool: 0.80),
+        Dish(id: "lemon", name: "柠檬黄", family: .glaze, pool: 0.80),
+        Dish(id: "douqing", name: "豆青", family: .glaze, pool: 0.80),
+        Dish(id: "jilan", name: "祭蓝", family: .glaze, pool: 0.80),
+        Dish(id: "aubergine", name: "茄皮紫", family: .glaze, pool: 0.80),
+        Dish(id: "langyao", name: "郎窑红", family: .glaze, pool: 0.80),
+
+        Dish(id: "crackle", name: "开片青瓷", family: .effect, pool: 0.78),
+        Dish(id: "tenmoku", name: "天目釉", family: .effect, pool: 0.80),
+        Dish(id: "jun", name: "钧瓷窑变", family: .effect, pool: 0.82),
+        Dish(id: "hare", name: "银兔毫", family: .effect, pool: 0.86),
+        Dish(id: "shino", name: "志野釉", family: .effect, pool: 0.78),
+        Dish(id: "oilspot", name: "油滴天目", family: .effect, pool: 0.82),
+        Dish(id: "ge", name: "金丝铁线", family: .effect, pool: 0.84),
+        Dish(id: "peacock", name: "孔雀蓝", family: .effect, pool: 0.82),
+        Dish(id: "peachbloom", name: "桃花釉", family: .effect, pool: 0.84),
+        Dish(id: "leaf", name: "木叶天目", family: .effect, pool: 0.82),
+        Dish(id: "snowflake", name: "雪花结晶", family: .effect, pool: 0.84),
+
+        Dish(id: "bamboo", name: "青花竹纹瓷", family: .painted, pool: 0.78),
+        Dish(id: "plum", name: "釉彩红梅", family: .painted, pool: 0.82),
+        Dish(id: "landscape", name: "青花山水", family: .painted, pool: 0.82),
+        Dish(id: "goldfish", name: "描金游鱼", family: .painted, pool: 0.82),
+        Dish(id: "lotus", name: "清荷蜻蜓", family: .painted, pool: 0.80),
+        Dish(id: "swallow", name: "柳枝春燕", family: .painted, pool: 0.80),
+        Dish(id: "orchid", name: "墨兰", family: .painted, pool: 0.80),
+        Dish(id: "crane", name: "祥云仙鹤", family: .painted, pool: 0.80),
+        Dish(id: "kaki", name: "柿柿如意", family: .painted, pool: 0.80),
+        Dish(id: "sparrow", name: "稻穗麻雀", family: .painted, pool: 0.80),
+
+        Dish(id: "fret", name: "青花回纹", family: .border, pool: 0.80),
+        Dish(id: "ruyi", name: "朱红如意", family: .border, pool: 0.80),
+        Dish(id: "starry", name: "星月描金", family: .border, pool: 0.79),
+        Dish(id: "petal", name: "青瓷莲瓣", family: .border, pool: 0.78),
+        Dish(id: "nacre", name: "黑漆螺钿", family: .border, pool: 0.79),
+        Dish(id: "wheat", name: "金色麦穗", family: .border, pool: 0.78),
+
+        Dish(id: "zisha", name: "紫砂", family: .stone, pool: 0.84),
+        Dish(id: "bluestone", name: "青黑石", family: .stone, pool: 0.81, well: SIMD2(0.025, 0.02)),
+        Dish(id: "jade", name: "羊脂白玉", family: .stone, pool: 0.84),
+        Dish(id: "taohe", name: "洮河青石", family: .stone, pool: 0.81, well: SIMD2(0.025, 0.02)),
+        Dish(id: "duanni", name: "黄金段泥", family: .stone, pool: 0.82),
     ]
 
     static func find(_ id: String) -> Dish { presets.first { $0.id == id } ?? standard }
@@ -314,7 +359,8 @@ struct DishPicture: View {
     private nonisolated static let swatchSide: CGFloat = 96
     private nonisolated(unsafe) static let swatchCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 32
+        // Room for every dish, or opening the panel would draw them all again.
+        c.countLimit = Dish.presets.count + 8
         return c
     }()
 

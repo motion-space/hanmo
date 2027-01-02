@@ -27,6 +27,14 @@ DISHES = {
     (2, 1, 0): "longquan", (2, 1, 1): "hare", (2, 1, 2): "shino",
     (3, 0, 0): "jade", (3, 0, 1): "taohe", (3, 0, 2): "duanni",
     (3, 1, 0): "plum", (3, 1, 1): "landscape", (3, 1, 2): "goldfish",
+    (4, 0, 0): "rouge", (4, 0, 1): "lemon", (4, 0, 2): "douqing",
+    (4, 1, 0): "jilan", (4, 1, 1): "aubergine", (4, 1, 2): "langyao",
+    (5, 0, 0): "oilspot", (5, 0, 1): "ge", (5, 0, 2): "peacock",
+    (5, 1, 0): "peachbloom", (5, 1, 1): "leaf", (5, 1, 2): "snowflake",
+    (6, 0, 0): "lotus", (6, 0, 1): "swallow", (6, 0, 2): "orchid",
+    (6, 1, 0): "crane", (6, 1, 1): "kaki", (6, 1, 2): "sparrow",
+    (7, 0, 0): "fret", (7, 0, 1): "ruyi", (7, 0, 2): "starry",
+    (7, 1, 0): "petal", (7, 1, 1): "nacre", (7, 1, 2): "wheat",
 }
 # Where the rim could not be found: centre x, y and the half-widths across and down, in the
 # sheet's pixels. 兔毫's rim is the colour of its shadow, and 天目's lies against one.
@@ -76,6 +84,31 @@ def rim(a, cx, cy):
     d[np.abs(d) > 4.5] = 0
     d = ndimage.gaussian_filter1d(ndimage.median_filter(d, 41, mode="wrap"), 10, mode="wrap")
     return cx, cy, rad + d
+
+
+def oval(a, x0, y0):
+    """The outline of a dish on the later sheets, which are some ten pixels taller than wide, as
+    the oval that lies on an edge all the way round with nothing but smooth ground and shadow
+    outside it. Looked for in the 512 pixel square at `x0`, `y0`."""
+    a = a[y0:y0 + 512, x0:x0 + 512]
+    g = np.sqrt(sum(ndimage.gaussian_gradient_magnitude(a[..., c], 0.9) ** 2 for c in range(3)))
+    # A faint edge counts nearly as much as a strong one: a white rim is hardly off its ground.
+    g = ndimage.gaussian_filter(g / (g + 4), 0.6)
+
+    def ring(q, out):
+        return ndimage.map_coordinates(g, [q[1] + (q[3] + out) * np.sin(TH), q[0] + (q[2] + out) * np.cos(TH)], order=1)
+
+    def miss(q):
+        # An edge further out means this is a line painted inside the rim.
+        return (np.max([ring(q, out) for out in range(3, 9)], axis=0) - ring(q, 0)).mean()
+
+    cx, cy, rx, ry = map(float, optimize.differential_evolution(
+        miss, [(246, 257), (246, 261), (219, 227), (224, 232)], seed=1, popsize=20, maxiter=120, tol=1e-6).x)
+    return x0 + cx, y0 + cy, ellipse(rx, ry)
+
+
+def ellipse(rx, ry):
+    return rx * ry / np.sqrt((ry * np.cos(TH)) ** 2 + (rx * np.sin(TH)) ** 2)
 
 
 def cut(a, cx, cy, R):
@@ -128,7 +161,9 @@ def main():
         a = sheets[sheet]
         if name in BY_HAND:
             cx, cy, rx, ry = BY_HAND[name]
-            R = rx * ry / np.sqrt((ry * np.cos(TH)) ** 2 + (rx * np.sin(TH)) ** 2)
+            R = ellipse(rx, ry)
+        elif sheet >= 4:
+            cx, cy, R = oval(a, 512 * col, 512 * row)
         else:
             cx, cy, R = rim(a, 256.0 + 512 * col, 256.0 + 512 * row)
         folder = OUT / f"Dish-{name}.imageset"
