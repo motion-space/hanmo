@@ -1079,7 +1079,9 @@ final class PaperCanvasView: MTKView, MTKViewDelegate {
     func runDemo() {
         guard let renderer, renderer.width > 0 else { return }
         renderer.clear()
-        demo = DemoPlayer(strokes: ProcessInfo.processInfo.arguments.contains("-demoDry") ? DemoStroke.drySuite : DemoStroke.suite, renderer: renderer, sheetSize: SIMD2(Float(renderer.width), Float(renderer.height)))
+        let args = ProcessInfo.processInfo.arguments
+        let strokes = args.contains("-demoSide") ? DemoStroke.sideSuite : args.contains("-demoDry") ? DemoStroke.drySuite : DemoStroke.suite
+        demo = DemoPlayer(strokes: strokes, renderer: renderer, sheetSize: SIMD2(Float(renderer.width), Float(renderer.height)))
         wake()
     }
 

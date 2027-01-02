@@ -79,8 +79,8 @@ precision highp float;
 layout(location = 0) in vec4 aTipRoot; // tip.xy, root.xy (sim px)
 layout(location = 1) in vec4 aRadii;   // tip radius, root radius, dryness, distance along stroke
 layout(location = 2) in vec4 aPigment; // rgb pigment, a water
-layout(location = 3) in vec4 aMisc;    // edge raggedness, bristle seed, axis.xy
-layout(location = 4) in vec4 aExtra;   // how far a wet edge feathers into the paper (px), thickness of the gold
+layout(location = 3) in vec4 aMisc;    // edge raggedness, bristle seed, direction of the hair tracks
+layout(location = 4) in vec4 aExtra;   // how far a wet edge feathers into the paper (px), thickness of the gold, unused, bend of the hair tracks (radians per px)
 layout(location = 5) in vec2 aCorner;  // per vertex: 0/1 corners of the quad
 uniform vec2 uSimSize;
 flat out vec4 sTipRoot;
@@ -123,6 +123,19 @@ vec4 paperAt(sampler2D paper, vec2 p) {
   return texelFetch(paper, clamp(ivec2(p), ivec2(0), sz - 1), 0);
 }
 
+// Where a pixel lies among the tracks of the hairs: x along them from the root, y across. Round a
+// curve the tracks are arcs about its centre, so that every footprint agrees where each hair ran.
+// z is how far from that centre it is, 1 at the root: the hairs near it turn on the spot.
+vec3 hairCoord(vec2 p) {
+  vec2 q = p - sTipRoot.zw, dir = sMisc.zw;
+  float a = dot(q, dir), l = dot(q, vec2(-dir.y, dir.x)), bend = sExtra.w;
+  if (abs(bend) < 1e-5) return vec3(a, l, 1.0);
+  float ka = bend * a, kl = 1.0 - bend * l;
+  float h = length(vec2(ka, kl));
+  // (1 - h) / bend, written so as not to lose the small difference.
+  return vec3(h < 1e-5 ? 0.0 : atan(ka, kl) / bend, (2.0 * l - bend * (l * l + a * a)) / (1.0 + h), h);
+}
+
 // Set by stampContact: how far inside the footprint the pixel is, and how loaded its hair.
 float contactDepth, contactCarry;
 
@@ -134,17 +147,18 @@ float stampContact(vec2 p, vec4 pt, float edge) {
   float cov = 1.0 - smoothstep(-edge - feather * 0.35, edge + feather, d + sMisc.x * ((grain - 0.5) * 4.0 + (pt.r - 0.4) * 3.0));
 
   // Bristles: each hair carries its own amount of ink; tracks stay coherent along the stroke.
-  vec2 axis = sMisc.zw;
-  float lat = dot(p - sTipRoot.zw, vec2(-axis.y, axis.x)) / max(sRadii.y, 0.5);
+  vec3 hair = hairCoord(p);
+  float lat = hair.y / max(sRadii.y, 0.5);
   float hairs = 7.0 + sRadii.y * 0.5;
-  float along = sRadii.w + dot(p - sTipRoot.zw, axis);
+  float along = sRadii.w + hair.x;
   float bn = vnoise(vec2(lat * hairs + sMisc.y * 31.0, along * 0.006));
   float bfine = vnoise(vec2(lat * hairs * 3.3 + sMisc.y * 11.0, along * 0.02));
   float carry = 0.6 * bn + 0.4 * bfine;
   contactDepth = -d;
   contactCarry = carry;
 
-  float dry = sRadii.z;
+  // Hairs turning on the spot rub their ink in.
+  float dry = sRadii.z * smoothstep(0.1, 0.6, hair.z);
   float t = 0.24 + 0.4 * dry - 0.55 * (1.0 - smoothstep(0.0, 0.12, dry));
   float soft = 0.035 + 0.03 * saturate(dry);
   float hairShare = 0.62 + 0.2 * saturate(dry);

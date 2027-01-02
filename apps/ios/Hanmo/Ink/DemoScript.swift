@@ -74,6 +74,17 @@ struct DemoStroke {
             DemoStroke(points: line(SIMD2(0.55, y), SIMD2(0.95, y)), duration: 0.22, force: { _ in 0.36 }, load: Float(load), pause: 0.1),
         ]
     }
+
+    /// 侧锋：the brush laid over and swept across its own lean as it runs dry, straight and turning,
+    /// then less far over and not at all round a bend, with a line at a normal writing angle under them to compare. Launch with `-demo -demoSide`,
+    /// and `-brush dou` for the big brush.
+    static let sideSuite: [DemoStroke] = [
+        DemoStroke(points: line(SIMD2(0.12, 0.62), SIMD2(0.42, 0.32)), duration: 0.22, force: { _ in 0.3 }, load: 0.12, altitude: 0.5),
+        DemoStroke(points: line(SIMD2(0.56, 0.62), SIMD2(0.88, 0.32), bow: 0.25), duration: 0.26, force: { _ in 0.3 }, load: 0.12, altitude: 0.5),
+        DemoStroke(points: line(SIMD2(0.10, 0.20), SIMD2(0.44, 0.10), bow: 0.3), duration: 0.3, force: { _ in 0.3 }, load: 0.05, altitude: 0.87),
+        DemoStroke(points: line(SIMD2(0.56, 0.20), SIMD2(0.90, 0.10), bow: 0.3), duration: 0.3, force: { _ in 0.3 }, load: 0.05),
+        DemoStroke(points: line(SIMD2(0.10, 0.88), SIMD2(0.90, 0.88)), duration: 0.5, force: { _ in 0.3 }, load: 0.12),
+    ]
 }
 
 /// Feeds a list of strokes to the engine in real time.

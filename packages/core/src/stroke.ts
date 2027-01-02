@@ -26,7 +26,8 @@ export interface BrushSample {
 
 /**
  * Floats per brush footprint; matches the instanced attributes of the stamp shaders:
- * tipRoot(4) radii(4) pigment(4) misc(4) extra(4: feather, gold film thickness).
+ * tipRoot(4) radii(4) pigment(4) misc(4: raggedness, seed, direction of the hair tracks)
+ * extra(4: feather, gold film thickness, unused, bend of the hair tracks).
  */
 export const STAMP_FLOATS = 20;
 
@@ -84,6 +85,17 @@ const LEAN: Vec2 = [-0.62, -0.78];
 const ENTRY_TIME = 0.12;
 /** …or after travelling this share of the brush's full width. */
 const ENTRY_LENGTH = 0.3;
+/** How far behind the root the path is looked at to tell how the hair tracks run, in footprint widths. */
+const TRACK_LENGTH = 0.8;
+/** The tightest the tracks bend: a radius of this share of the footprint's width. */
+const TRACK_RADIUS = 0.6;
+/**
+ * Swept sideways or round a bend, the belly of the tuft does not follow its point over the same
+ * paper, and wets it better: this much less dry.
+ */
+const SIDE_WET = 0.08;
+/** Cosine of the turn past which the brush is doubling back. */
+const TRACK_BREAK = -0.6;
 /**
  * How far a pen's hairs run on past where it left the glass, against a finger's. The pen has
  * already told how it lifted, so they need not guess as far.
@@ -111,6 +123,8 @@ export class StrokeEngine {
   /** 0…1: how far a hand with no force sensor has sunk the brush in by lingering (顿笔). */
   private dwell = 0;
   private axis: Vec2 = [0, -1];
+  /** Where the root has lately been, oldest first: x, y and the distance along the stroke. See `track`. */
+  private trail: [number, number, number][] = [];
   private speed = 0;
   private lastTime = 0;
   private startTime = 0;
@@ -254,6 +268,7 @@ export class StrokeEngine {
     this.dwell = 0;
     this.momentum = 0;
     this.heading = [0, 1];
+    this.trail = [[s.position[0], s.position[1], 0]];
     this.pendingStep = 0;
     this._seed = seed ?? Math.random();
     this.entry = this.entryAt(s.time);
@@ -334,6 +349,7 @@ export class StrokeEngine {
         const tp: Vec2 = [this.tip[0] + (newTip[0] - this.tip[0]) * t, this.tip[1] + (newTip[1] - this.tip[1]) * t];
         const w = this.width + (newWidth - this.width) * t;
         this.distance += distStep;
+        this.follow(r, this.heading, w);
         this.deposit(r, tp, w, inkStep);
       }
       this.root = newRoot;
@@ -347,6 +363,7 @@ export class StrokeEngine {
       this.tip = newTip;
       this.width = newWidth;
       this.distance += segLength;
+      this.follow(newRoot, this.heading, newWidth);
       this.pendingStep += segLength;
       const spacing = Math.max(0.75, newWidth * 0.09);
       if (this.pendingStep >= spacing) {
@@ -403,6 +420,7 @@ export class StrokeEngine {
       const leash = wi * 0.85;
       if (bl > leash) tp = [r[0] + (bx / bl) * leash, r[1] + (by / bl) * leash];
       this.distance += stepLength;
+      this.follow([r[0], r[1]], along, wi);
       this.deposit([...r], tp, wi, stepLength);
     }
     this.root = r;
@@ -475,6 +493,58 @@ export class StrokeEngine {
 
   // MARK: Deposition
 
+  /** Remembers that the root has come to `r`, going `along`. */
+  private follow(r: Vec2, along: Vec2, w: number) {
+    const t = this.trail;
+    const last = t[t.length - 1];
+    if (t.length > 1) {
+      const before = t[t.length - 2];
+      const ux = last[0] - before[0], uy = last[1] - before[1];
+      // Doubling back, the tracks start afresh.
+      if (ux * along[0] + uy * along[1] < TRACK_BREAK * len(ux, uy)) t.splice(0, t.length - 1);
+    }
+    if (this.distance - last[2] < Math.max(1, 0.04 * w)) return;
+    t.push([r[0], r[1], this.distance]);
+    const keep = this.distance - 2 * this.maxWidth;
+    while (t.length > 2 && t[1][2] < keep) t.shift();
+  }
+
+  /** Where the root was `back` px ago along the stroke. */
+  private trailAt(back: number, r: Vec2): Vec2 {
+    const want = this.distance - back;
+    let next: [number, number, number] = [r[0], r[1], this.distance];
+    for (let i = this.trail.length - 1; i >= 0; i--) {
+      const p = this.trail[i];
+      if (p[2] <= want) {
+        const k = (want - p[2]) / Math.max(1e-6, next[2] - p[2]);
+        return [p[0] + (next[0] - p[0]) * k, p[1] + (next[1] - p[1]) * k];
+      }
+      next = p;
+    }
+    return [next[0], next[1]];
+  }
+
+  /**
+   * The direction of the hair tracks at the root, and how they bend (radians per px): the circle
+   * through the root and two places it has just been. A hair leaves its track along the travel,
+   * whichever way the tuft lies, and round a curve the track curves too. Every footprint must
+   * agree with the last about where each hair ran: where they do not, each shows its own hairs,
+   * side by side like the teeth of a comb.
+   */
+  private track(r: Vec2, w: number): { dir: Vec2; bend: number } {
+    const back = Math.min(this.distance - this.trail[0][2], Math.max(4, TRACK_LENGTH * w));
+    if (back < 0.5) return { dir: this.axis, bend: 0 };
+    const b = this.trailAt(back / 2, r), c = this.trailAt(back, r);
+    const x1 = r[0] - b[0], y1 = r[1] - b[1], x2 = b[0] - c[0], y2 = b[1] - c[1];
+    const l1 = len(x1, y1), l2 = len(x2, y2), l3 = len(x1 + x2, y1 + y2);
+    if (l1 < 1e-3) return { dir: this.heading, bend: 0 };
+    const limit = 1 / Math.max(2, TRACK_RADIUS * w);
+    const bend = l2 < 1e-3 || l3 < 1e-3 ? 0 : clamp((2 * (x2 * y1 - y2 * x1)) / (l1 * l2 * l3), -limit, limit);
+    // From the chord to the tangent at the root.
+    const a = Math.atan2(y1, x1) + Math.asin(clamp((bend * l1) / 2, -1, 1));
+    return { dir: [Math.cos(a), Math.sin(a)], bend };
+  }
+
   private get speedN() {
     return Math.min(1.5, this.speed / (this.pxPerCM * 60));
   }
@@ -529,6 +599,8 @@ export class StrokeEngine {
     const dx = r[0] - tp[0], dy = r[1] - tp[1];
     const dl = len(dx, dy);
     if (dl > 0.5) this.axis = [dx / dl, dy / dl];
+    const { dir, bend } = this.track(r, w);
+    const aside = Math.min(1, Math.max(Math.abs(this.axis[0] * dir[1] - this.axis[1] * dir[0]), 3 * Math.abs(bend) * w));
     const pg = this.brush.dye;
     const body = this.brush.body;
     const feather = ((this.paper.absorbency * Math.min(1, water / 1.5) * 5 * this.pxPerCM) / 36) * (1 - body);
@@ -539,11 +611,11 @@ export class StrokeEngine {
     this.boundsMax = [Math.max(this.boundsMax[0], r[0] + pad, tp[0] + pad), Math.max(this.boundsMax[1], r[1] + pad, tp[1] + pad)];
     const s = this.scratch;
     s[0] = tp[0]; s[1] = tp[1]; s[2] = r[0]; s[3] = r[1];
-    s[4] = tipRadius; s[5] = rootRadius; s[6] = seep ? 0 : dryness; s[7] = this.distance;
+    s[4] = tipRadius; s[5] = rootRadius; s[6] = seep ? 0 : Math.max(0, dryness - SIDE_WET * aside); s[7] = this.distance;
     s[8] = pg[0] * pigment; s[9] = pg[1] * pigment; s[10] = pg[2] * pigment; s[11] = water;
     // A seeping brush soaks in everywhere, with no bristle gaps.
-    s[12] = seep ? 0 : rough; s[13] = this._seed; s[14] = this.axis[0]; s[15] = this.axis[1];
+    s[12] = seep ? 0 : rough; s[13] = this._seed; s[14] = dir[0]; s[15] = dir[1];
     s[16] = feather;
-    s[17] = 4.2 * this.brush.metal * (0.6 + 0.4 * Math.min(1, this.brush.load / 0.3)); s[18] = 0; s[19] = 0;
+    s[17] = 4.2 * this.brush.metal * (0.6 + 0.4 * Math.min(1, this.brush.load / 0.3)); s[18] = 0; s[19] = bend;
   }
 }
