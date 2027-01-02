@@ -179,8 +179,9 @@ def write(im, name, quality):
 def main(look=None):
     for name, (picture, *_, shows, (x, y)) in STONES.items():
         im = stone(name)
-        print(name, "mean", [round(float(v), 3) for v in np.asarray(im, np.float32).reshape(-1, 3).mean(0) / 255])
+        print(name, "mean", [round(float(v), 3) for v in np.asarray(im, np.float64).reshape(-1, 3).mean(0) / 255])
         if look:
+            Path(look).mkdir(parents=True, exist_ok=True)
             four = Image.new("RGB", (1400, 1400))
             for i in range(4):
                 four.paste(im.resize((700, 700), Image.LANCZOS), (i % 2 * 700, i // 2 * 700))

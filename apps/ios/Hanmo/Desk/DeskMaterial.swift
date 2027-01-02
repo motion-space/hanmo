@@ -111,7 +111,7 @@ struct DeskMaterial: Identifiable, Hashable {
     /// Every jade a desk or a tray can be of, with its colour over all as design/desk-jade/make.py
     /// prints it (the white one, design/desk-gems/make.py).
     static let jades = [
-        jade("white", "白玉", RGB(0.884, 0.923, 0.917)),
+        jade("white", "白玉", RGB(0.880, 0.894, 0.896)),
         jade("mutton", "羊脂白玉", RGB(0.870, 0.860, 0.806)),
         jade("celadon", "青白玉", RGB(0.681, 0.758, 0.699)),
         jade("xiuyu", "岫玉", RGB(0.627, 0.708, 0.449)),
@@ -130,9 +130,9 @@ struct DeskMaterial: Identifiable, Hashable {
     /// Every gemstone a desk or a tray can be of, with its colour over all as
     /// design/desk-gems/make.py prints it.
     static let gems = [
-        gem("cinnabar", "朱砂", RGB(0.626, 0.105, 0.075)),
-        gem("turquoise", "绿松石", RGB(0.392, 0.669, 0.707)),
-        gem("beeswax", "蜜蜡", RGB(0.827, 0.656, 0.278)),
+        gem("cinnabar", "朱砂", RGB(0.625, 0.105, 0.075)),
+        gem("turquoise", "绿松石", RGB(0.401, 0.664, 0.689)),
+        gem("beeswax", "蜜蜡", RGB(0.844, 0.654, 0.278)),
     ]
     private static func gem(_ id: String, _ name: String, _ colour: RGB) -> DeskMaterial {
         var stone = jade(id, name, colour)
