@@ -1144,10 +1144,12 @@ private struct DishesChoices: View {
     @Environment(\.panelHeadInset) private var headInset
 
     private static let dishNames: [String: String] = Dictionary(uniqueKeysWithValues: Dish.presets.map { ($0.id, localized($0.name)) })
+    private static let families: [(family: Dish.Family, items: [Dish])] =
+        Dish.Family.allCases.map { f in (f, Dish.presets.filter { $0.family == f }) }
 
     var body: some View {
+        // Four across where it is narrow, a popover or a phone: six leave a name no room.
         let across = inPanel || sizeClass == .compact ? 4 : 6
-        let rows = (Dish.presets.count + across - 1) / across
         let chosen = dishBinding(place)
         VStack(spacing: 14) {
             Picker("盘", selection: $place) {
@@ -1156,48 +1158,60 @@ private struct DishesChoices: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(.trailing, headInset)
-            // Four across where it is narrow, a popover or a phone: six leave a name no room.
-            VStack(spacing: 10) {
-                ForEach(0..<rows, id: \.self) { row in
-                    HStack(alignment: .top, spacing: 6) {
-                        ForEach(0..<across, id: \.self) { col in
-                            let index = row * across + col
-                            if index < Dish.presets.count {
-                                let dish = Dish.presets[index]
-                                let selected = dish.id == chosen.wrappedValue
-                                let label = Self.dishNames[dish.id] ?? dish.name
-                                Button {
-                                    chosen.wrappedValue = dish.id
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        DishPicture(dish: dish)
-                                            .environment(\.swatch, true)
-                                            .background { DishSwatchShadow() }
-                                            .padding(3)
-                                            .overlay(Circle().strokeBorder(Color.primary.opacity(selected ? 0.9 : 0), lineWidth: 2))
-                                        // All of one size: a long name goes onto a second line rather than
-                                        // being shrunk to fit beside names that are not.
-                                        Text(verbatim: label).font(.system(size: 10, weight: selected ? .semibold : .regular, design: .serif))
-                                            .multilineTextAlignment(.center)
-                                            .lineLimit(2...3)
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .top)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(Text(verbatim: label))
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                            } else {
-                                Color.clear.frame(maxWidth: .infinity)
-                            }
-                        }
+            VStack(alignment: .leading, spacing: 22) {
+                ForEach(Self.families, id: \.family) { entry in
+                    PanelSection(title: entry.family.name) {
+                        grid(entry.items, across: across, chosen: chosen)
                     }
-                    .leftOutUnseen()
                 }
             }
             .blursAtFoot()
         }
+    }
+
+    private func grid(_ dishes: [Dish], across: Int, chosen: Binding<String>) -> some View {
+        VStack(spacing: 10) {
+            ForEach(0..<(dishes.count + across - 1) / across, id: \.self) { row in
+                HStack(alignment: .top, spacing: 6) {
+                    ForEach(0..<across, id: \.self) { col in
+                        let index = row * across + col
+                        if index < dishes.count {
+                            button(dishes[index], chosen: chosen)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+                .leftOutUnseen()
+            }
+        }
+    }
+
+    private func button(_ dish: Dish, chosen: Binding<String>) -> some View {
+        let selected = dish.id == chosen.wrappedValue
+        let label = Self.dishNames[dish.id] ?? dish.name
+        return Button {
+            chosen.wrappedValue = dish.id
+        } label: {
+            VStack(spacing: 4) {
+                DishPicture(dish: dish)
+                    .environment(\.swatch, true)
+                    .background { DishSwatchShadow() }
+                    .padding(3)
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(selected ? 0.9 : 0), lineWidth: 2))
+                // All of one size: a long name goes onto a second line rather than
+                // being shrunk to fit beside names that are not.
+                Text(verbatim: label).font(.system(size: 10, weight: selected ? .semibold : .regular, design: .serif))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2...3)
+                    .frame(maxWidth: .infinity)
+            }
+            .frame(maxWidth: .infinity, alignment: .top)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: label))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func dishBinding(_ place: Dish.Place) -> Binding<String> {
