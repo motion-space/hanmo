@@ -173,7 +173,7 @@ struct TrayMaterial: Identifiable, Hashable {
     var wood: DeskMaterial
     /// How much darker the tray's floor lies than its rim.
     var dim: Double
-    /// Metal or jade, not wood: what lies on it is plain, not gilt and brass.
+    /// Metal or stone, not wood: what lies on it is plain, not gilt and brass.
     var plain = false
     /// Dark enough for light lettering.
     var dark = true
@@ -182,14 +182,14 @@ struct TrayMaterial: Identifiable, Hashable {
     static let automaticID = "auto"
     private static let silver = metals[0], graphite = metals[1]
 
-    static let presets: [TrayMaterial] = [find(automaticID, dark: false)] + metals + jades + woods
+    static let presets: [TrayMaterial] = [find(automaticID, dark: false)] + metals + stones + woods
     /// Every metal a desk can be of, in the same order.
     private static let metals = DeskMaterial.metals.map { desk in
         TrayMaterial(id: String(desk.id.dropFirst("metal-".count)), name: desk.name, wood: desk,
                      dim: desk.isLight ? 0.12 : 0.3, plain: true, dark: !desk.isLight)
     }
-    /// Every jade a desk can be of, in the same order.
-    private static let jades = DeskMaterial.jades.map { desk in
+    /// Every jade and gemstone a desk can be of, in the same order.
+    private static let stones = (DeskMaterial.jades + DeskMaterial.gems).map { desk in
         var stone = desk
         // On a tray it is no larger than on a dish, and as bright. The figure lies smaller, for a
         // tray to have some of it.
@@ -204,7 +204,7 @@ struct TrayMaterial: Identifiable, Hashable {
         // A little of the window only: what lies on a tray is small, and is to be read.
         wood.varnish *= 0.7
         // Gilt lettering needs a floor that is deep enough, and does not show on a pale wood.
-        let dims = ["elm": 0.58, "bamboo": 0.58, "padauk": 0.45, "maple": 0.1]
+        let dims = ["elm": 0.58, "bamboo": 0.58, "padauk": 0.45, "nanmu": 0.58, "maple": 0.1]
         return TrayMaterial(id: desk.id, name: desk.name, wood: wood, dim: dims[desk.id] ?? 0.33, dark: !desk.isLight)
     }
 
