@@ -43,3 +43,5 @@ python design/desk-surfaces/make.py <放原图的文件夹>
 金属桌面和金属托盘没有贴图，是 App 画的（`Surfaces.metal` 的 `blastedMetalFragment`）：大片柔和的反光和暗面，加上逐像素的细颗粒。
 
 玉石桌面和玉石托盘的贴图另有来源和脚本，见 [`design/desk-jade`](../desk-jade/README.md)。
+
+金丝楠木、白玉和宝石（朱砂、绿松石、蜜蜡）见 [`design/desk-gems`](../desk-gems/README.md)。

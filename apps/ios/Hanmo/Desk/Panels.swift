@@ -1119,7 +1119,7 @@ private struct TrayChoices: View {
     @AppStorage("trayMaterial") private var trayID = TrayMaterial.automaticID
 
     private static let families: [(family: DeskMaterial.Family, items: [TrayMaterial])] =
-        [DeskMaterial.Family.metal, .jade, .wood].map { f in (f, TrayMaterial.presets.filter { $0.wood.family == f }) }
+        [DeskMaterial.Family.metal, .jade, .gem, .wood].map { f in (f, TrayMaterial.presets.filter { $0.wood.family == f }) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {

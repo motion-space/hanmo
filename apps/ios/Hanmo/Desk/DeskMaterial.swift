@@ -6,7 +6,7 @@ struct DeskMaterial: Identifiable, Hashable {
     var name: String
     var localizedName: String { localized(name) }
     /// 0 timber, 1 bamboo, 2 stone (see `deskSurface` in Surfaces.metal), 3 painted, 4 concrete,
-    /// 5 linen laid over the desk, 6 blasted metal, 7 polished jade.
+    /// 5 linen laid over the desk, 6 blasted metal, 7 polished jade or gemstone.
     var kind: Float
     var dark: RGB
     var light: RGB
@@ -23,16 +23,19 @@ struct DeskMaterial: Identifiable, Hashable {
     /// How wide one tile of the picture lies, in points.
     static let pictureTile: CGFloat = 900
     var tile: CGFloat = pictureTile
+    /// Polished as jade is, and not jade: it is sorted apart.
+    var gem = false
 
     /// What the tops are sorted under where one is chosen.
     enum Family: CaseIterable {
-        case plain, cloth, metal, jade, wood, stone
+        case plain, cloth, metal, jade, gem, wood, stone
 
         var name: LocalizedStringKey {
             switch self {
             case .plain: "素色"
             case .metal: "金属"
             case .jade: "玉石"
+            case .gem: "宝石"
             case .wood: "木质"
             case .stone: "石质"
             case .cloth: "布艺"
@@ -45,7 +48,7 @@ struct DeskMaterial: Identifiable, Hashable {
         case 2, 4: .stone
         case 5: .cloth
         case 6: .metal
-        case 7: .jade
+        case 7: gem ? .gem : .jade
         default: .wood
         }
     }
@@ -106,8 +109,9 @@ struct DeskMaterial: Identifiable, Hashable {
     }
 
     /// Every jade a desk or a tray can be of, with its colour over all as design/desk-jade/make.py
-    /// prints it.
+    /// prints it (the white one, design/desk-gems/make.py).
     static let jades = [
+        jade("white", "白玉", RGB(0.880, 0.894, 0.896)),
         jade("mutton", "羊脂白玉", RGB(0.870, 0.860, 0.806)),
         jade("celadon", "青白玉", RGB(0.681, 0.758, 0.699)),
         jade("xiuyu", "岫玉", RGB(0.627, 0.708, 0.449)),
@@ -123,7 +127,22 @@ struct DeskMaterial: Identifiable, Hashable {
                      varnish: colour.g > 0.5 ? 0.55 : 0.26)
     }
 
-    static let presets: [DeskMaterial] = [automaticMetal(dark: false)] + metals + jades + [
+    /// Every gemstone a desk or a tray can be of, with its colour over all as
+    /// design/desk-gems/make.py prints it.
+    static let gems = [
+        gem("cinnabar", "朱砂", RGB(0.625, 0.105, 0.075)),
+        gem("turquoise", "绿松石", RGB(0.401, 0.664, 0.689)),
+        gem("beeswax", "蜜蜡", RGB(0.844, 0.654, 0.278)),
+    ]
+    private static func gem(_ id: String, _ name: String, _ colour: RGB) -> DeskMaterial {
+        var stone = jade(id, name, colour)
+        stone.id = "gem-" + id
+        stone.picture = "Gem-" + id
+        stone.gem = true
+        return stone
+    }
+
+    static let presets: [DeskMaterial] = [automaticMetal(dark: false)] + metals + jades + gems + [
         DeskMaterial(id: automaticID, name: "默认", kind: 3, dark: RGB(0.93, 0.93, 0.92), light: RGB(0.955, 0.955, 0.95), sheen: 0.04),
         DeskMaterial(id: "white", name: "纯白", kind: 3, dark: RGB(0.93, 0.93, 0.92), light: RGB(0.955, 0.955, 0.95), sheen: 0.04),
         DeskMaterial(id: "mist", name: "雾灰", kind: 3, dark: RGB(0.74, 0.745, 0.75), light: RGB(0.78, 0.785, 0.79), sheen: 0.06),
@@ -133,6 +152,8 @@ struct DeskMaterial: Identifiable, Hashable {
         DeskMaterial(id: "concrete", name: "水泥", kind: 4, dark: RGB(0.29, 0.29, 0.285), light: RGB(0.45, 0.45, 0.44), sheen: 0.12),
         DeskMaterial(id: "walnut", name: "黑胡桃木", kind: 0, dark: RGB(0.150, 0.100, 0.075), light: RGB(0.300, 0.210, 0.170),
                      picture: "Desk-walnut", varnish: gloss),
+        DeskMaterial(id: "nanmu", name: "金丝楠木", kind: 0, dark: RGB(0.420, 0.285, 0.125), light: RGB(0.690, 0.515, 0.265),
+                     plank: 4000, sheen: 0.5, knots: 0, picture: "Desk-nanmu", varnish: gloss),
         DeskMaterial(id: "purpleheart", name: "紫苏木", kind: 0, dark: RGB(0.190, 0.095, 0.110), light: RGB(0.360, 0.195, 0.220),
                      plank: 4000, sheen: 0.5, knots: 0, picture: "Desk-purpleheart", varnish: glossOnDark),
         DeskMaterial(id: "wenge", name: "鸡翅木", kind: 0, dark: RGB(0.110, 0.075, 0.050), light: RGB(0.340, 0.235, 0.170),
