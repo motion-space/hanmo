@@ -156,10 +156,8 @@ final class StrokeEngine {
     /// 0…1: how far a hand with no force sensor has sunk the brush in by lingering (顿笔).
     private var dwell: Float = 0
     private var axis = SIMD2<Float>(0, -1)
-    /// Where the brush has been heading over the last stretch; zero until it sets off. See `turn`.
-    private var drift = SIMD2<Float>()
-    /// How far the Pencil is laid over, as of the last sample: see `tilt(_:)`.
-    private var laid: Float = 0
+    /// Where the root has lately been, oldest first: x, y and the distance along the stroke. See `track`.
+    private var trail: [SIMD3<Float>] = []
     private var travel = SIMD2<Float>(0, 1)
     private var pendingStep: Float = 0
     private var speed: Float = 0
@@ -191,10 +189,15 @@ final class StrokeEngine {
     /// How far a Pencil's hairs run on past where it left the glass, against a finger's. The
     /// Pencil has already told how it lifted, so they need not guess as far.
     private static let penCarry: Float = 0.6
-    /// Share of the footprint's width over which the direction of travel is evened out, for `turn`.
-    private static let driftLength: Float = 0.35
-    /// The tilt by which the hair tracks have turned all the way from the tuft to the travel.
-    private static let turnTilt: Float = 0.3
+    /// How far behind the root the path is looked at to tell how the hair tracks run, in footprint widths.
+    private static let trackLength: Float = 0.8
+    /// The tightest the tracks bend: a radius of this share of the footprint's width.
+    private static let trackRadius: Float = 0.6
+    /// Swept sideways or round a bend, the belly of the tuft does not follow its point over the
+    /// same paper, and wets it better: this much less dry.
+    private static let sideWet: Float = 0.08
+    /// Cosine of the turn past which the brush is doubling back.
+    private static let trackBreak: Float = -0.6
     /// 0…1: how far a Pencil has come into the stroke. A brush lands on the very point of its
     /// hairs, so the footprint opens from nothing over the first stretch however hard the Pencil
     /// hits the glass; held still, it opens in place instead.
@@ -295,8 +298,8 @@ final class StrokeEngine {
         dwell = 0
         momentum = 0
         travel = SIMD2(0, 1)
-        drift = .zero
-        laid = tilt(s)
+        trail.removeAll(keepingCapacity: true)
+        trail.append(SIMD3(s.position.x, s.position.y, 0))
         pendingStep = 0
         seed = fixedSeed ?? Float.random(in: 0...1)
         entry = entryAt(s.time)
@@ -332,7 +335,6 @@ final class StrokeEngine {
         let lag: Float = target > press ? 0.028 + 0.05 * (1 - entry) : 0.018
         press += (target - press) * (1 - exp(-dt / lag))
         let tiltAmount = tilt(s)
-        laid = tiltAmount
         let newWidth = footprintWidth(press: press, tilt: tiltAmount)
         let leash = newWidth * (0.85 + 1.3 * tiltAmount) * (0.8 + 0.4 * softness)
 
@@ -371,7 +373,7 @@ final class StrokeEngine {
                 let tp = tip + (newTip - tip) * t
                 let w = width + (newWidth - width) * t
                 distance += distStep
-                follow(travel, step: distStep, width: w)
+                follow(r, along: travel, width: w)
                 deposit(root: r, tip: tp, width: w, stepLength: inkStep)
             }
             root = newRoot
@@ -384,7 +386,7 @@ final class StrokeEngine {
             tip = newTip
             width = newWidth
             distance += segLength
-            follow(travel, step: segLength, width: newWidth)
+            follow(newRoot, along: travel, width: newWidth)
             pendingStep += segLength
             let spacing = max(0.75, newWidth * 0.09)
             if pendingStep >= spacing {
@@ -438,7 +440,7 @@ final class StrokeEngine {
             let leash = wi * 0.85
             if backLength > leash { tp = r + back / backLength * leash }
             distance += stepLength
-            follow(along, step: stepLength, width: wi)
+            follow(r, along: along, width: wi)
             deposit(root: r, tip: tp, width: wi, stepLength: stepLength)
         }
         root = r
@@ -508,18 +510,57 @@ final class StrokeEngine {
 
     // MARK: Deposition
 
-    private func follow(_ along: SIMD2<Float>, step: Float, width w: Float) {
-        drift += (along - drift) * (1 - exp(-step / max(1, Self.driftLength * w)))
+    /// Remembers that the root has come to `r`, going `along`.
+    private func follow(_ r: SIMD2<Float>, along: SIMD2<Float>, width w: Float) {
+        guard let last = trail.last else { return }
+        if trail.count > 1 {
+            let before = trail[trail.count - 2]
+            let way = SIMD2(last.x - before.x, last.y - before.y)
+            // Doubling back, the tracks start afresh.
+            if simd_dot(way, along) < Self.trackBreak * simd_length(way) { trail.removeFirst(trail.count - 1) }
+        }
+        guard distance - last.z >= max(1, 0.04 * w) else { return }
+        trail.append(SIMD3(r.x, r.y, distance))
+        let keep = distance - 2 * maxWidth
+        var old = 0
+        while trail.count - old > 2, trail[old + 1].z < keep { old += 1 }
+        if old > 0 { trail.removeFirst(old) }
     }
 
-    /// Radians from the axis of the tuft to the way its hairs' tracks run. A hair leaves its track
-    /// along the travel. Held normally the tuft trails the hand, so its axis says as much, and this
-    /// is exactly 0. Laid over (侧锋) it can be swept sideways: tracks drawn along the axis would
-    /// lie across the stroke, and each footprint would show as one tooth of a comb.
-    private var turn: Float {
-        let f = min(1, laid / Self.turnTilt)
-        guard f > 0, simd_length(drift) >= 1e-3 else { return 0 }
-        return atan2(axis.x * drift.y - axis.y * drift.x, simd_dot(axis, drift)) * f * f * (3 - 2 * f)
+    /// Where the root was `back` px ago along the stroke.
+    private func trailAt(_ back: Float, from r: SIMD2<Float>) -> SIMD2<Float> {
+        let want = distance - back
+        var next = SIMD3(r.x, r.y, distance)
+        for p in trail.reversed() {
+            if p.z <= want {
+                let k = (want - p.z) / max(1e-6, next.z - p.z)
+                return SIMD2(p.x + (next.x - p.x) * k, p.y + (next.y - p.y) * k)
+            }
+            next = p
+        }
+        return SIMD2(next.x, next.y)
+    }
+
+    /// The direction of the hair tracks at the root, and how they bend (radians per px): the circle
+    /// through the root and two places it has just been. A hair leaves its track along the travel,
+    /// whichever way the tuft lies, and round a curve the track curves too. Every footprint must
+    /// agree with the last about where each hair ran: where they do not, each shows its own hairs,
+    /// side by side like the teeth of a comb.
+    private func track(at r: SIMD2<Float>, width w: Float) -> (dir: SIMD2<Float>, bend: Float) {
+        let back = min(distance - (trail.first?.z ?? distance), max(4, Self.trackLength * w))
+        guard back >= 0.5 else { return (axis, 0) }
+        let b = trailAt(back / 2, from: r), c = trailAt(back, from: r)
+        let near = r - b, far = b - c
+        let l1 = simd_length(near), l2 = simd_length(far), l3 = simd_length(near + far)
+        guard l1 >= 1e-3 else { return (travel, 0) }
+        let limit = 1 / max(2, Self.trackRadius * w)
+        var bend: Float = 0
+        if l2 >= 1e-3, l3 >= 1e-3 {
+            bend = min(limit, max(-limit, 2 * (far.x * near.y - far.y * near.x) / (l1 * l2 * l3)))
+        }
+        // From the chord to the tangent at the root.
+        let a = atan2(near.y, near.x) + asin(min(1, max(-1, bend * l1 / 2)))
+        return (SIMD2(cos(a), sin(a)), bend)
     }
 
     private var speedN: Float { min(1.5, speed / (pxPerCM * 60)) }
@@ -556,7 +597,7 @@ final class StrokeEngine {
         let stamp = instance(root: r, tip: tp, width: w, pigment: pigment, water: water)
         stamps.append(stamp)
         // A dry brush only touches here and there, so it gives up its last ink slowly.
-        let touching = max(0.2, 1 - 0.8 * stamp.radii.z)
+        let touching = max(0.2, 1 - 0.8 * currentDryness)
         consume(area: stepLength * w * (0.45 + 1.1 * load) * touching * (1 + 0.25 * body))
     }
 
@@ -583,6 +624,8 @@ final class StrokeEngine {
         let tipRadius = max(0.4, w * 0.11)
         let d = r - tp
         if simd_length(d) > 0.5 { axis = simd_normalize(d) }
+        let (dir, bend) = track(at: r, width: w)
+        let aside = min(1, max(abs(axis.x * dir.y - axis.y * dir.x), 3 * abs(bend) * w))
         let pg = brush.dye * pigment
         let body = brush.body
         let feather = Float(paper.absorbency) * min(1, water / 1.5) * 5 * pxPerCM / 36 * (1 - body)
@@ -594,10 +637,10 @@ final class StrokeEngine {
         boundsMax = simd_max(boundsMax, simd_max(r, tp) + pad)
         return StampInstance(
             tipRoot: SIMD4(tp.x, tp.y, r.x, r.y),
-            radii: SIMD4(tipRadius, rootRadius, dryness, distance),
+            radii: SIMD4(tipRadius, rootRadius, max(0, dryness - Self.sideWet * aside), distance),
             pigment: SIMD4(pg.x, pg.y, pg.z, water),
-            misc: SIMD4(rough, seed, axis.x, axis.y),
+            misc: SIMD4(rough, seed, dir.x, dir.y),
             extra: SIMD4(feather, 4.2 * (brush.metal + brush.chalk + 0.6 * standing) * (0.6 + 0.4 * min(1, load / 0.3)),
-                         brush.isWhite || standing > 0 ? 1 : 0, turn))
+                         brush.isWhite || standing > 0 ? 1 : 0, bend))
     }
 }

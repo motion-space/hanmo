@@ -114,8 +114,8 @@ struct Stamp {
     float4 tipRoot; // tip.xy, root.xy (sim px)
     float4 radii;   // tip radius, root radius, dryness, distance along stroke
     float4 pigment; // rgb pigment, a water
-    float4 misc;    // edge raggedness, bristle seed, axis.xy
-    float4 extra;   // how far a wet edge feathers into the paper (px), thickness of the gold, 1 if it is white, turn of the hair tracks
+    float4 misc;    // edge raggedness, bristle seed, direction of the hair tracks
+    float4 extra;   // how far a wet edge feathers into the paper (px), thickness of the gold, 1 if it is white, bend of the hair tracks (radians per px)
 };
 
 struct StampV {
@@ -163,17 +163,21 @@ static float4 paperAt(texture2d<float> paper, float2 p) {
     return paper.read(uint2(clamp(p, float2(0.0), float2(paper.get_width() - 1, paper.get_height() - 1))));
 }
 
-// How much of the footprint actually touches the paper at this pixel.
-//
-// The way the hairs' tracks run: the axis of the tuft, turned towards the travel when the brush is
-// laid over (StrokeEngine.turn). Unturned it is the axis itself, to the bit.
-static float2 hairAxis(Stamp s) {
-    float turn = s.extra.w;
-    if (turn == 0.0) return s.misc.zw;
-    float c = cos(turn), n = sin(turn);
-    return float2(s.misc.z * c - s.misc.w * n, s.misc.z * n + s.misc.w * c);
+// Where a pixel lies among the tracks of the hairs: x along them from the root, y across. Round a
+// curve the tracks are arcs about its centre, so that every footprint agrees where each hair ran.
+// z is how far from that centre it is, 1 at the root: the hairs near it turn on the spot.
+static float3 hairCoord(Stamp s, float2 p) {
+    float2 q = p - s.tipRoot.zw, dir = s.misc.zw;
+    float a = dot(q, dir), l = dot(q, float2(-dir.y, dir.x)), bend = s.extra.w;
+    if (abs(bend) < 1e-5) return float3(a, l, 1.0);
+    float ka = bend * a, kl = 1.0 - bend * l;
+    float h = length(float2(ka, kl));
+    // (1 - h) / bend, written so as not to lose the small difference.
+    return float3(atan2(ka, kl) / bend, (2.0 * l - bend * (l * l + a * a)) / (1.0 + h), h);
 }
 
+// How much of the footprint actually touches the paper at this pixel.
+//
 // `p` is in sim px whatever the target; `pt` is the paper there and `edge` half the width of an
 // edge in sim px, so the same footprint can be laid down at any resolution.
 static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
@@ -189,8 +193,9 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
 
     // Coverage thins steadily with dryness. At 1 the wettest hairs still draw unbroken tracks,
     // so a fast dry stroke stays a stroke; only past that does the brush stop marking.
-    // Swept sideways, the belly of the tuft follows its point over the same paper, and wets it better.
-    float dry = max(0.0, s.radii.z - 0.08 * abs(sin(s.extra.w)));
+    // Hairs turning on the spot rub their ink in.
+    float3 hair = hairCoord(s, p);
+    float dry = s.radii.z * smoothstep(0.1, 0.6, hair.z);
     float t = 0.24 + 0.4 * dry - 0.55 * (1.0 - smoothstep(0.0, 0.12, dry));
     float soft = 0.035 + 0.03 * saturate(dry);
     // With no contact the mark is empty. With its entire mask below zero,
@@ -199,12 +204,11 @@ static float stampContact(Stamp s, float2 p, float4 pt, float edge) {
 
     // Bristles: the tuft is many hairs, each carrying its own amount of ink. Their tracks stay
     // coherent along the stroke, and break up into 飞白 as the brush runs dry or moves fast.
-    float2 axis = hairAxis(s);
-    float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
+    float lat = hair.y / max(s.radii.y, 0.5);
     float hairs = 7.0 + s.radii.y * 0.5;
     // Distance along the stroke at this pixel rather than at the stamp, so that neighbouring
     // stamps agree about each hair and its track comes out continuous instead of beaded.
-    float along = s.radii.w + dot(p - s.tipRoot.zw, axis);
+    float along = s.radii.w + hair.x;
     float bn = vnoise(float2(lat * hairs + s.misc.y * 31.0, along * 0.006));
     float bfine = vnoise(float2(lat * hairs * 3.3 + s.misc.y * 11.0, along * 0.02));
     float carry = 0.6 * bn + 0.4 * bfine;
@@ -222,10 +226,10 @@ static float stampFilm(Stamp s, float2 p, float c) {
     float d = teardrop(p, s.tipRoot.xy, s.tipRoot.zw, s.radii.x, s.radii.y);
     float dome = sin(1.5708 * saturate(-d / (0.6 * s.radii.y)));
     // The hairs of stampContact.
-    float2 axis = hairAxis(s);
-    float lat = dot(p - s.tipRoot.zw, float2(-axis.y, axis.x)) / max(s.radii.y, 0.5);
+    float3 hair = hairCoord(s, p);
+    float lat = hair.y / max(s.radii.y, 0.5);
     float hairs = 7.0 + s.radii.y * 0.5;
-    float along = s.radii.w + dot(p - s.tipRoot.zw, axis);
+    float along = s.radii.w + hair.x;
     float carry = 0.6 * vnoise(float2(lat * hairs + s.misc.y * 31.0, along * 0.006))
                 + 0.4 * vnoise(float2(lat * hairs * 3.3 + s.misc.y * 11.0, along * 0.02));
     float t = s.extra.y * (0.45 + 0.55 * dome) * (0.65 + 0.7 * carry);
